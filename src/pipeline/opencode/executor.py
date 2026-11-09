@@ -179,6 +179,9 @@ class NativeSupervisor:
     def _native_error(self, error):
         private = [self.config.get("litellm_key")]
         if self.runtime is not None:
+            auth = getattr(self.runtime, "_subscription_auth", None)
+            if auth is not None:
+                private.extend(auth.secrets())
             runtime_config = getattr(self.runtime, "config", {})
             private.extend(runtime_config.get("mcp", {}).get("work4me", {}).get("environment", {}).values())
             http = getattr(self.runtime, "_http", None)
@@ -579,9 +582,10 @@ class NativeSupervisor:
         try:
             with ControlService(self.dispatch) as control:
                 runtime_config = build_runtime_config(
-                    self.root, gateway_url=self.config["litellm_url"], api_key=self.config["litellm_key"],
+                    self.root, gateway_url=self.config.get("litellm_url", ""), api_key=self.config.get("litellm_key", ""),
                     coordinator_model=self.config["models"]["design"]["model"],
                     worker_model=self.config["models"]["specialist"]["model"], max_steps=self.settings.max_steps,
+                    model_provider=self.settings.model_provider,
                 )
                 runtime_config["mcp"] = {"work4me": control.config(self.settings.wall_timeout_s)}
                 coordinator_tools = (set(TOOLS) - set(REPORT_TOOLS)) | {"coordinator_report"}
@@ -589,7 +593,8 @@ class NativeSupervisor:
                 runtime_config["agent"][WORKER]["permission"]["work4me_worker_report"] = "allow"
                 runtime_config["agent"][REVIEWER]["permission"]["work4me_review_report"] = "allow"
                 sanitized = copy.deepcopy(runtime_config)
-                sanitized["provider"]["litellm"]["options"]["apiKey"] = "<private>"
+                if self.settings.model_provider == "litellm":
+                    sanitized["provider"]["litellm"]["options"]["apiKey"] = "<private>"
                 sanitized["mcp"]["work4me"]["environment"] = {"control": "private-loopback"}
                 self.policy_digest = digest(sanitized)
                 write_json(self.run_dir / "execution" / "policy.json", sanitized)
@@ -597,6 +602,7 @@ class NativeSupervisor:
                 self._active()
                 self.runtime = OpenCodeRuntime(
                     self.root, runtime_config, executable=self.settings.executable,
+                    chatgpt_auth_file=self.settings.chatgpt_auth_file,
                     startup_timeout_s=self.settings.startup_timeout_s,
                     request_timeout_s=self.settings.request_timeout_s,
                     wall_timeout_s=max(0.01, self.deadline - time.monotonic()),

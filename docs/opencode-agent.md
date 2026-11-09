@@ -172,3 +172,101 @@ Before using this checkout through the host, refresh its existing `bind: git`
 provider activation after source/skill changes. Host activation, isolated runtime
 checks, durable native resume, other entry modes and default cutover remain
 separate gated work. The legacy executor remains available for those modes.
+
+## ChatGPT subscription model provider
+
+The native executor also accepts `pipeline.opencode.model_provider: "chatgpt"`.
+The default remains `"litellm"`. This option uses OpenCode 1.19.0's built-in
+OpenAI/Codex OAuth integration. A ChatGPT subscription is not a LiteLLM key or an
+OpenAI API billing balance. Account eligibility, available models, and subscription
+usage limits still apply. This does not raise or bypass the gateway budget.
+
+### One-time login
+
+Create a dedicated OpenCode login store from a trusted directory:
+
+```bash
+umask 077
+XDG_DATA_HOME="$HOME/.local/share/Agents/opencode-subscription" \
+  "$HOME/.opencode/bin/opencode" auth login --pure --provider openai \
+  --method "ChatGPT Pro/Plus (browser)"
+```
+
+Complete the browser sign-in with the account whose subscription you want to use.
+For a headless machine, use the device-code method offered by `opencode auth login
+--pure --provider openai` instead. Do not select an API-key method. The new store
+must contain only `openai` OAuth credentials and remain owned by the current user
+with mode `0600`. Never put it in the assigned project or commit it. Do not reuse
+this agent's Codex auth cache or your general multi-provider OpenCode auth file.
+Do not log in or log out against this dedicated store while an assignment runs.
+
+### Configuration
+
+Merge this fragment into your existing Agents configuration, keeping the other
+pipeline/language settings:
+
+```json
+{
+  "models": {
+    "design": {"model": "gpt-6.1-sol", "provider": "acp"},
+    "specialist": {"model": "gpt-6-luna", "provider": "acp"}
+  },
+  "pipeline": {
+    "executor": "opencode_agent",
+    "opencode": {
+      "model_provider": "chatgpt",
+      "chatgpt_auth_file": "~/.local/share/Agents/opencode-subscription/opencode/auth.json"
+    }
+  }
+}
+```
+
+`gpt-6.1-sol` was verified with this machine's subscription on November 9, 2026;
+availability can differ between accounts. Set both roles to GPT model IDs available to
+your account. The existing role `provider: "acp"` field remains the legacy routing
+schema; `pipeline.opencode.model_provider` selects native inference routing.
+ChatGPT routing generates `openai/<role model>`. LiteLLM routing generates
+`litellm/<role model>`. There is no model substitution or paid API fallback.
+The subscription configuration may omit `litellm_url` and `litellm_key`.
+Missing/invalid OAuth, concurrent use of the store, unavailable models, and exhausted
+subscription limits fail the assignment instead of changing providers.
+
+### Runtime behavior and verification
+
+The supervisor still owns worker scheduling, reports, validation, review, ACP
+responses, and Git delivery. Only native inference routing/authentication changes.
+The runtime enables trusted built-in plugins for OAuth; external plugins remain
+disabled through `--pure`, empty plugin configuration, isolated config directories,
+and project control checks. The sole enabled model provider is `openai`.
+
+The runtime links its private `data/opencode/auth.json` to the dedicated store.
+OpenCode writes refreshed tokens through that link immediately, so normal cleanup
+and process termination preserve the refreshed login. A nonblocking file lease
+prevents two Work4Me assignments from refreshing the same store concurrently;
+external login programs do not participate in that lease. Native session/config
+state is still temporary and removed on cleanup. No durable conversation resume
+is added. Read policy denies the runtime directory and auth file; these capability
+restrictions are not an OS sandbox. OAuth values are excluded from policy/settings
+artifacts and redacted from native error evidence.
+
+Verification includes fixture tests for provider selection, validation, lease
+exclusion, credential rejection, refresh persistence, cleanup, and executor output.
+A check against the installed OpenCode 1.19.0 binary used dummy OAuth credentials:
+`GET /provider` reported only OpenAI connected and listed the configured example
+model; `PUT /auth/openai` persisted a simulated token rotation to the dedicated
+store. No inference request was made. A subsequent live connectivity check reused this machine's existing OpenCode OAuth
+store. The account rejected `gpt-5.4`; its model catalog listed `gpt-6.1-sol`, which
+returned exactly `PONG` through the managed runtime in 6.11 seconds. Runtime cleanup
+passed. The active role configuration was subsequently split: `models.design.model`
+uses `gpt-6.1-sol` for the coordinator, including planning and delegation;
+`models.specialist.model` uses `gpt-6-luna` for workers and reviewers. A live worker
+ping with `gpt-6-luna` returned `PONG` in 8.41 seconds, with cleanup passing. These
+checks verify inference authentication and routing; they are not a full
+coding-pipeline acceptance test.
+
+References checked November 9, 2026:
+
+- OpenAI authentication: <https://developers.openai.com/codex/auth>
+- ChatGPT plan usage: <https://developers.openai.com/siwc/token-sharing-open-source>
+- Pinned native integration: <https://github.com/anomalyco/opencode/blob/v1.19.0/packages/opencode/src/plugin/openai/codex.ts>
+- Native plugin loading: <https://github.com/anomalyco/opencode/blob/v1.19.0/packages/opencode/src/plugin/index.ts>

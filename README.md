@@ -38,3 +38,8 @@ implementation completion; `pipeline_outcome`, `validation_status`, and
 `external_testing_status` describe verification separately. The finalized
 `implementation_result_path` points to task and declared AC-coverage evidence
 for the host's Code artifacts. See [ACP Integration](docs/acp-integration.md).
+
+The native executor also supports an explicit ChatGPT subscription route with
+`pipeline.opencode.model_provider: "chatgpt"` and a dedicated OpenCode OAuth login.
+See [subscription setup](docs/opencode-agent.md#chatgpt-subscription-model-provider)
+for login, role models, account limits, and credential handling.

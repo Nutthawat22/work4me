@@ -639,3 +639,41 @@ def test_rollover_requires_a_new_report_even_if_failed_session_reported(config, 
 def test_session_rollover_setting_rejects_invalid_values(value):
     with pytest.raises(ValueError, match="max_session_rollovers"):
         OpenCodeSettings.load({"max_session_rollovers": value})
+
+
+def test_subscription_executor_routes_roles_without_gateway_and_exports_no_credentials(config, project, engine):
+    from pipeline.config_validation import validate_config
+    config.pop("litellm_url")
+    config.pop("litellm_key")
+    config["pipeline"]["opencode"].update(model_provider="chatgpt", chatgpt_auth_file="/private/subscription/auth.json")
+    for role in ("design", "specialist"):
+        config["models"][role]["model"] = "gpt-5.4"
+    assert validate_config(config) == []
+    assert runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project))
+    native = engine.instances[0].config
+    assert native["enabled_providers"] == ["openai"]
+    assert native["model"] == "openai/gpt-5.4"
+    assert all(agent["model"] == "openai/gpt-5.4" for agent in native["agent"].values())
+    run, _, _ = artifacts(config)
+    policy = json.loads((run / "execution/policy.json").read_text())
+    assert set(policy["provider"]) == {"openai"}
+    assert "apiKey" not in json.dumps(policy)
+
+
+@pytest.mark.parametrize("options", [
+    {"model_provider": "other"},
+    {"model_provider": "chatgpt"},
+    {"model_provider": "chatgpt", "chatgpt_auth_file": "relative/auth.json"},
+    {"chatgpt_auth_file": "/private/auth.json"},
+])
+def test_subscription_settings_reject_incomplete_or_ambiguous_options(options):
+    with pytest.raises(ValueError):
+        OpenCodeSettings.load(options)
+
+
+def test_subscription_rejects_legacy_executor_and_non_gpt_roles(config):
+    from pipeline.config_validation import validate_config
+    config["pipeline"]["opencode"].update(model_provider="chatgpt", chatgpt_auth_file="/private/auth.json")
+    assert any("explicit GPT" in message for message in validate_config(config))
+    config["pipeline"]["executor"] = "legacy"
+    assert any("requires pipeline.executor" in message for message in validate_config(config))

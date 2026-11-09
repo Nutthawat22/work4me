@@ -297,3 +297,92 @@ def test_lifetime_guard_stops_native_descendants_when_outer_parent_dies():
             except ProcessLookupError:
                 pass
         outer.stdout.close()
+
+
+def subscription_config(project):
+    return build_runtime_config(project, gateway_url="", api_key="",
+                                coordinator_model="gpt-5.4", worker_model="gpt-5.4",
+                                model_provider="chatgpt")
+
+
+def write_oauth(path):
+    data = {"openai": {"type": "oauth", "access": "fixture-access-private",
+                       "refresh": "fixture-refresh-private", "expires": 4_000_000_000_000}}
+    path.write_text(json.dumps(data))
+    path.chmod(0o600)
+    return data
+
+
+def test_subscription_uses_native_openai_without_gateway_credentials(project):
+    cfg = subscription_config(project)
+    assert cfg["enabled_providers"] == ["openai"]
+    assert set(cfg["provider"]) == {"openai"}
+    assert "apiKey" not in cfg["provider"]["openai"]["options"]
+    assert "baseURL" not in cfg["provider"]["openai"]["options"]
+    assert cfg["model"] == "openai/gpt-5.4"
+    assert all(agent["model"] == "openai/gpt-5.4" for agent in cfg["agent"].values())
+
+
+def test_subscription_link_persists_native_refresh_and_cleanup_preserves_login(project, owned_server):
+    path = project.parent / "auth.json"
+    data = write_oauth(path)
+    cfg = subscription_config(project)
+    with OpenCodeRuntime(project, cfg, chatgpt_auth_file=str(path)) as runtime:
+        env = owned_server["environment"]
+        assert env["OPENCODE_DISABLE_DEFAULT_PLUGINS"] == "0"
+        assert env["OPENCODE_PURE"] == "1"
+        target = Path(env["XDG_DATA_HOME"]) / "opencode/auth.json"
+        assert target.is_symlink()
+        assert json.loads(target.read_text()) == data
+        data["openai"]["refresh"] = "rotated-refresh-private"
+        target.write_text(json.dumps(data))
+        assert json.loads(path.read_text()) == data
+        assert "rotated-refresh-private" in runtime._subscription_auth.secrets()
+        assert runtime.config["agent"]["work4me-worker"]["permission"]["read"][str(path)] == "deny"
+        assert "rotated-refresh-private" not in json.dumps(runtime.config)
+    assert not target.exists()
+    assert json.loads(path.read_text()) == data
+    assert str(path) not in cfg["agent"]["work4me-worker"]["permission"]["read"]
+    # The lease is released; a following assignment can reuse the login.
+    with OpenCodeRuntime(project, cfg, chatgpt_auth_file=str(path)):
+        pass
+
+
+@pytest.mark.parametrize("failure", ["missing", "api", "mixed", "public", "link", "workspace", "invalid"])
+def test_subscription_auth_fails_closed_before_start(project, owned_server, failure):
+    path = project.parent / "auth.json"
+    data = write_oauth(path)
+    if failure == "missing":
+        path.unlink()
+    elif failure == "api":
+        path.write_text(json.dumps({"openai": {"type": "api", "key": "private-key"}}))
+    elif failure == "mixed":
+        data["other"] = {"type": "api", "key": "other-private"}
+        path.write_text(json.dumps(data))
+    elif failure == "public":
+        path.chmod(0o644)
+    elif failure == "link":
+        link = path.with_name("linked-auth.json")
+        link.symlink_to(path)
+        path = link
+    elif failure == "workspace":
+        path = project / "auth.json"
+        write_oauth(path)
+    elif failure == "invalid":
+        path.write_text("invalid private text")
+    with pytest.raises(ValueError) as error:
+        with OpenCodeRuntime(project, subscription_config(project), chatgpt_auth_file=str(path)):
+            pytest.fail("Invalid login cannot start a server")
+    assert "private-key" not in str(error.value)
+    assert "private text" not in str(error.value)
+    assert owned_server["environment"] is None
+
+
+def test_subscription_store_cannot_be_used_by_two_assignments(project, owned_server):
+    path = project.parent / "auth.json"
+    write_oauth(path)
+    cfg = subscription_config(project)
+    with OpenCodeRuntime(project, cfg, chatgpt_auth_file=str(path)):
+        with pytest.raises(ValueError, match="already in use"):
+            with OpenCodeRuntime(project, cfg, chatgpt_auth_file=str(path)):
+                pytest.fail("Concurrent refresh must be refused")

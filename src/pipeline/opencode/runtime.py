@@ -17,6 +17,8 @@ import threading
 import time
 from typing import Iterator
 
+from pipeline.opencode.auth import SubscriptionAuth
+
 import requests
 
 from pipeline.opencode.policy import RUNTIME_VERSION, SESSION_PERMISSIONS, validate_workspace
@@ -40,6 +42,7 @@ class OpenCodeRuntime:
         config: dict,
         *,
         executable: str = "opencode",
+        chatgpt_auth_file: str | None = None,
         startup_timeout_s: float = 60,
         request_timeout_s: float = 60,
         wall_timeout_s: float = 7200,
@@ -51,7 +54,11 @@ class OpenCodeRuntime:
         if not workspace.is_absolute() or not workspace.is_dir() or workspace.is_symlink():
             raise ValueError("OpenCode workspace must be an existing absolute directory")
         self.workspace = workspace.resolve()
-        self.config = config
+        self.config = json.loads(json.dumps(config))
+        subscription = config.get("enabled_providers") == ["openai"]
+        if subscription != (chatgpt_auth_file is not None):
+            raise ValueError("OpenAI subscription runtime requires an explicit dedicated auth file")
+        self._subscription_auth = SubscriptionAuth(chatgpt_auth_file, self.workspace) if subscription else None
         self.executable = executable
         self.startup_timeout_s = startup_timeout_s
         self.request_timeout_s = request_timeout_s
@@ -94,6 +101,22 @@ class OpenCodeRuntime:
 
         self._state = tempfile.TemporaryDirectory(prefix="work4me-opencode-")
         state = Path(self._state.name)
+        if self._subscription_auth is not None:
+            try:
+                self._subscription_auth.attach(state / "data" / "opencode" / "auth.json")
+            except BaseException:
+                self.close()
+                raise
+        # Keep runtime secrets and the dedicated login store out of native reads.
+        private_paths = [state]
+        if self._subscription_auth is not None:
+            private_paths.append(self._subscription_auth.path.resolve())
+        for agent in self.config.get("agent", {}).values():
+            reads = agent.get("permission", {}).get("read")
+            if isinstance(reads, dict):
+                for private in private_paths:
+                    for pattern in (str(private), str(private / "**"), str(private).lstrip("/"), str(private / "**").lstrip("/")):
+                        reads[pattern] = "deny"
         config_path = state / "runtime.json"
         config_path.write_text(json.dumps(self.config), encoding="utf-8")
         config_path.chmod(0o600)
@@ -119,7 +142,7 @@ class OpenCodeRuntime:
             "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
             "OPENCODE_DISABLE_CLAUDE_CODE": "1",
             "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
-            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "0" if self._subscription_auth else "1",
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
             "OPENCODE_DISABLE_MODELS_FETCH": "1",
             "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER": "1",
@@ -128,7 +151,7 @@ class OpenCodeRuntime:
             "OPENCODE_SERVER_PASSWORD": self._http.auth[1],
         })
         for name in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "OPENCODE_CONFIG_DIR"):
-            Path(env[name]).mkdir(parents=True, mode=0o700)
+            Path(env[name]).mkdir(parents=True, mode=0o700, exist_ok=True)
         self._deadline = time.monotonic() + self.wall_timeout_s
         try:
             self.process = subprocess.Popen(
@@ -280,3 +303,5 @@ class OpenCodeRuntime:
             if self._state is not None:
                 self._state.cleanup()
                 self._state = None
+            if self._subscription_auth is not None:
+                self._subscription_auth.close()

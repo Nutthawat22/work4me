@@ -84,6 +84,7 @@ def build_runtime_config(
     worker_model: str,
     native_delegation: bool = False,
     max_steps: int = 12,
+    model_provider: str = "litellm",
 ) -> dict:
     """Build policy from trusted inputs; a task prompt cannot grant capabilities.
 
@@ -94,11 +95,16 @@ def build_runtime_config(
         raise ValueError("OpenCode requires an existing absolute workspace directory")
     if not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps <= 0:
         raise ValueError("OpenCode max_steps must be a positive integer")
-    if not gateway_url.startswith(("http://", "https://")):
+    if model_provider not in ("litellm", "chatgpt"):
+        raise ValueError("Unsupported OpenCode model provider")
+    if model_provider == "litellm" and not gateway_url.startswith(("http://", "https://")):
         raise ValueError("OpenCode gateway_url must use HTTP or HTTPS")
-    if not all(isinstance(value, str) and value for value in (api_key, coordinator_model, worker_model)):
+    if not all(isinstance(value, str) and value for value in (coordinator_model, worker_model)) or (model_provider == "litellm" and not api_key):
         raise ValueError("OpenCode provider credentials and model names are required")
 
+    provider_id = "openai" if model_provider == "chatgpt" else "litellm"
+    if model_provider == "chatgpt" and any(not model.startswith("gpt-") or "/" in model for model in (coordinator_model, worker_model)):
+        raise ValueError("ChatGPT requires explicit GPT model IDs for design and specialist")
     protected = PROTECTED_PATHS
     # The managed runtime disables native Git, so non-Git permission paths can
     # be relative to '/'. Allow both representations of this workspace only.
@@ -129,7 +135,7 @@ def build_runtime_config(
         return {
             "mode": mode,
             "description": f"Work4Me {name}; static-only Code assignment",
-            "model": f"litellm/{model}",
+            "model": f"{provider_id}/{model}",
             "steps": max_steps,
             "permission": permission,
             "prompt": (
@@ -144,7 +150,7 @@ def build_runtime_config(
             ),
         }
 
-    return {
+    result = {
         "$schema": "https://opencode.ai/config.json",
         "enabled_providers": ["litellm"],
         "provider": {
@@ -158,8 +164,8 @@ def build_runtime_config(
                 "models": {model: {"name": model} for model in dict.fromkeys((coordinator_model, worker_model))},
             },
         },
-        "model": f"litellm/{coordinator_model}",
-        "small_model": f"litellm/{worker_model}",
+        "model": f"{provider_id}/{coordinator_model}",
+        "small_model": f"{provider_id}/{worker_model}",
         "default_agent": COORDINATOR,
         "subagent_depth": 1,
         "permission": {"*": "deny"},
@@ -177,3 +183,13 @@ def build_runtime_config(
         "mcp": {},
         "instructions": [],
     }
+
+    if model_provider == "chatgpt":
+        result["enabled_providers"] = ["openai"]
+        # Use OpenCode's built-in OpenAI SDK/model catalog and OAuth plugin.
+        # No gateway key, endpoint override, or API-key fallback is configured.
+        result["provider"] = {"openai": {"options": {
+            "timeout": MODEL_TIMEOUT_MS, "headerTimeout": MODEL_TIMEOUT_MS,
+            "chunkTimeout": MODEL_TIMEOUT_MS,
+        }}}
+    return result

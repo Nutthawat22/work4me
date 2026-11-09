@@ -77,7 +77,13 @@ def validate_config(config: dict) -> list[str]:
     if not isinstance(config, dict):
         return [f"Config root must be a JSON object, got {type(config).__name__}"]
 
+    native_cfg = config.get("pipeline", {})
+    subscription = (isinstance(native_cfg, dict) and native_cfg.get("executor") == "opencode_agent"
+                    and isinstance(native_cfg.get("opencode"), dict)
+                    and native_cfg["opencode"].get("model_provider") == "chatgpt")
     for key, expected_type in REQUIRED_TOP_LEVEL.items():
+        if subscription and key in ("litellm_url", "litellm_key") and key not in config:
+            continue
         if key not in config:
             errors.append(f"Missing required key: {key}")
         elif not isinstance(config[key], expected_type):
@@ -124,8 +130,17 @@ def validate_config(config: dict) -> list[str]:
         from pipeline.opencode.settings import OpenCodeSettings, selected_executor
         try:
             executor = selected_executor(config)
-            OpenCodeSettings.load(pipeline_cfg.get("opencode"))
-            if executor == "opencode_agent":
+            native = OpenCodeSettings.load(pipeline_cfg.get("opencode"))
+            if native.model_provider == "chatgpt" and executor != "opencode_agent":
+                errors.append("ChatGPT subscription requires pipeline.executor=opencode_agent")
+            if executor == "opencode_agent" and native.model_provider == "chatgpt":
+                for role in REQUIRED_MODEL_KEYS:
+                    model_entries = config.get("models")
+                    model = model_entries.get(role, {}) if isinstance(model_entries, dict) else {}
+                    model = model.get("model") if isinstance(model, dict) else None
+                    if not isinstance(model, str) or not model.startswith("gpt-") or "/" in model:
+                        errors.append(f"models.{role}.model must be an explicit GPT model ID for ChatGPT")
+            if executor == "opencode_agent" and native.model_provider == "litellm":
                 for name in ("litellm_url", "litellm_key"):
                     if not isinstance(config.get(name), str) or not config[name].strip():
                         errors.append(f"{name} must be non-empty for opencode_agent")

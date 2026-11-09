@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, fields
 @dataclass(frozen=True)
 class OpenCodeSettings:
     executable: str = "opencode"
+    model_provider: str = "litellm"
+    chatgpt_auth_file: str | None = None
     wall_timeout_s: int = 7200
     startup_timeout_s: int = 60
     request_timeout_s: int = 60
@@ -43,6 +45,14 @@ class OpenCodeSettings:
                 raise ValueError(f"pipeline.opencode.{name} must be an integer from {minimum} to {maximum}")
         if not isinstance(settings.executable, str) or not settings.executable.strip():
             raise ValueError("pipeline.opencode.executable must be a non-empty executable path/name")
+        if settings.model_provider not in ("litellm", "chatgpt"):
+            raise ValueError("pipeline.opencode.model_provider must be litellm or chatgpt")
+        if settings.model_provider == "chatgpt":
+            from pathlib import Path
+            if not isinstance(settings.chatgpt_auth_file, str) or not Path(settings.chatgpt_auth_file).expanduser().is_absolute():
+                raise ValueError("pipeline.opencode.chatgpt_auth_file must be an absolute dedicated OpenCode OAuth file")
+        elif settings.chatgpt_auth_file is not None:
+            raise ValueError("chatgpt_auth_file requires model_provider=chatgpt")
         return settings
 
     def public(self) -> dict:
