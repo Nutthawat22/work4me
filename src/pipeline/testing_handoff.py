@@ -856,6 +856,19 @@ def build_testing_handoff(config: dict, run_dir: str) -> dict[str, Any]:
         for entry in task.get("owned_files", [])
         if isinstance(entry, dict)
     })
+    if run_manifest.get("executor") == "opencode_agent":
+        # Native tasks discover files during implementation and intentionally
+        # do not create the legacy ownership plan. Infer language hints from
+        # actual source inventory, keeping dependency/runtime versions separate.
+        suffixes = {Path(path).suffix.casefold() for root in project_roots for path in _walk_files(root)}
+        detected = set()
+        for language, language_config in config.get("languages", {}).items():
+            extensions = language_config.get("file_extension", [])
+            if isinstance(extensions, str):
+                extensions = [extensions]
+            if any(isinstance(extension, str) and extension.casefold() in suffixes for extension in extensions):
+                detected.add(language)
+        runtimes = sorted(detected)
     compose_files, services = _compose_services(project_roots)
     project_files = {
           "run_dir": os.path.realpath(inventory_run_dir),

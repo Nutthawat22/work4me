@@ -2,8 +2,12 @@
 
 Assessment date: 2026-11-05. Examined the current `feature/v4` working tree,
 including its uncommitted changes. Installed OpenCode version: `1.19.0`.
-This is an architecture assessment; the replacement runtime has not been built
-or exercised against a model.
+This records the original architecture assessment. Implementation has since
+reached an opt-in static executor: see the [milestone evidence](opencode-agent-milestone.md)
+and [current executor guide](opencode-agent.md).
+
+The [migration plan](opencode-agent-migration-plan.md) defines the phased
+implementation on `feature/opencode_agent`, based on committed v4 `9893440`.
 
 ## Recommendation and objective
 

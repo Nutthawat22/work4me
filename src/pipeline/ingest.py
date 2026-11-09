@@ -37,6 +37,7 @@ from pipeline.project_paths import PROJECT_ROOT
 from pipeline.config_validation import validate_config
 from pipeline.master import MasterAgent, MasterPlanError
 from pipeline.runner import load_config, run_pipeline
+from pipeline.opencode.settings import selected_executor
 
 MANIFEST_FILENAME = "MANIFEST.sha256"
 DESIGN_DOC_RELPATH = "02-technical-design/04-technical-design.md"
@@ -355,6 +356,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {error}")
         return 1
 
+    if selected_executor(config) != "legacy":
+        print("opencode_agent currently supports fresh existing_project ACP assignments; handoff ingestion requires pipeline.executor=legacy.")
+        return 1
     master = MasterAgent(config)
 
     label_base = os.path.basename(package_dir.rstrip(os.sep))

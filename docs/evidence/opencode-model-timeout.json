@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "original_run": "0020-req2-3-design-an-internal-url-shortener",
+  "root_cause": "Generated provider timeout of 60000ms aborts a complete model request/stream after 60 seconds.",
+  "original_error": "UnknownError",
+  "original_native_message_lost": true,
+  "original_failed_step_duration_s_inferred_from_message_identifiers": 60.125,
+  "worker_reproduction": {
+    "scope": "failed worker only, reconstructed brief, copied workspace",
+    "model": "claude-sonnet-5",
+    "error_type": "OpenCodeError",
+    "error": "Native UnknownError: The operation timed out.",
+    "runtime_stopped": true,
+    "control_service_stopped": true,
+    "elapsed_s": 105.11,
+    "original_project_unchanged": true,
+    "source_files": 22
+  },
+  "post_fix_slow_response_probe": {
+    "runtime_version": "1.19.0",
+    "elapsed_s": 65.73,
+    "provider_timeout": false,
+    "error": null,
+    "passed": true,
+    "mode": "deterministic local fixture, no paid model calls",
+    "runtime_stopped": true
+  },
+  "focused_tests": {
+    "passed": 57
+  },
+  "fix": {
+    "provider_total_timeout": false,
+    "assignment_deadline_enforced": true,
+    "header_and_idle_stream_timeouts_retained": true,
+    "error_diagnostics": "Bounded name/message/status/retryability with known credentials redacted; no raw headers/request/response fields."
+  },
+  "model_metadata_observation": {
+    "opencode": {
+      "context": 0,
+      "output": 0
+    },
+    "gateway": {
+      "max_input_tokens": 1000000,
+      "max_output_tokens": 128000
+    },
+    "causal_status": "Separate model metadata gap; not evidence of context overflow in this failure."
+  },
+  "upstream_timeout_implementation": "https://github.com/anomalyco/opencode/blob/v1.19.0/packages/opencode/src/provider/provider.ts#L94",
+  "full_prompt_rerun_after_fix": false
+}

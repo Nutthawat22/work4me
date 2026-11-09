@@ -4,6 +4,13 @@ This document describes how to invoke this repository's automated multi-agent co
 
 ## 1. What this is
 
+`pipeline.executor` defaults to `legacy`, described below. The opt-in
+`opencode_agent` executor supports fresh existing-project ACP assignments with
+native OpenCode workers, independent review and automatic static repair. See
+[OpenCode executor](opencode-agent.md) for pinned runtime requirements, config,
+artifacts and the current rollout boundaries. Both paths keep this ACP wire
+contract and implementation-result schema; they do not run project tests.
+
 This repository implements an automated multi-agent code-generation pipeline (category-based multi-file task planning → sequential task dispatch → specialist code generation → deterministic static validation/repair). The pipeline does not run generated-project tests/builds or install application dependencies. Every run creates an external testing handoff. A separate Docker-isolated testing agent can be delegated manually over ACP or CLI; it is not launched by the implementation pipeline. The pipeline itself is exposed as a standard **ACP Agent** — a subprocess that any ACP-compliant client can spawn, initialize, and drive through a `new_session` → `prompt` handshake, with progress streamed back live as the run executes. See [Task Planning And Execution](task-workflow.md) for task categories, ownership, retries, and artifacts.
 
 If you already have (or are building) your own ACP client, you can drive this pipeline the same way you'd drive any other ACP agent (e.g. an editor plugin driving a coding assistant). If you don't, [section 4](#4-minimal-example-client-python) has a minimal working example.
@@ -226,7 +233,15 @@ When `prompt` resolves, `PromptResponse.stop_reason` is one of:
 
 Prompts submitted to one server process are queued FIFO. Only one full pipeline run executes at a time, covering planning, sequential task dispatch, static validation/repair, progress delivery, and run teardown. Independent work items also remain sequential. This is process-local coordination only; separate server processes do not share the queue.
 
-### 3.9 Cancellation caveat
+### 3.9 Cancellation
+
+With `pipeline.executor: "opencode_agent"`, cancellation signals the native
+supervisor, stops the owned runtime process group and waits for teardown before
+returning a cancelled outcome. Partial edits remain. Trusted static analysis can
+take up to its own 30-second bound to finish. Outer-server loss and native
+resume/recovery are not supported yet.
+
+The following best-effort behavior applies to the default `legacy` executor.
 
 Calling `session/cancel` is **best-effort only**. It sets `cancel_requested`, but does not stop the active pipeline or remove a queued run. The pipeline completes, including file writes and teardown, before the prompt responds with `stop_reason: "cancelled"`; structured status and `outcome` become `cancelled`, while `pipeline_outcome` retains a known static outcome where available. Cancelling the ACP request itself while queued removes that queue entry. Cancelling it while active waits for the blocking pipeline to finish before releasing the queue slot.
 

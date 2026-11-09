@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "mode": "deterministic_real_opencode",
+  "passed": true,
+  "terminal_reason": "completed",
+  "checks": {
+    "passing_static_receipt": true,
+    "independent_review": true,
+    "native_source_edit": true,
+    "implementation_result": true,
+    "cleanup": true,
+    "failed_static_receipt": true,
+    "repaired_static_receipt": true,
+    "same_task_repair": true,
+    "worker_cannot_delegate": true,
+    "reviewer_cannot_edit": true,
+    "git_metadata_unchanged": true,
+    "original_checkout_unchanged": true
+  },
+  "native_sessions": 3,
+  "native_turns": 23,
+  "host": {
+    "actual_host_acp_client": true,
+    "host_code_manifest_schema": true,
+    "status_polls": 84,
+    "one_provider_assignment": true,
+    "captured_bytes": 262,
+    "stream_truncated": false,
+    "provider_source_fingerprint": "b4378a60acce8577c97ffd484ae2eb724fd49d7aad1ab784e4370b3818fbb455",
+    "provider_activation": "not_activated_fixture_only",
+    "host_client_sha256": "7231e7fb642aeb7db537cd84b476f13c1d6368e6b75b572f10c33d87328238a2"
+  }
+}

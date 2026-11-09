@@ -87,6 +87,7 @@ from pipeline.master import MasterPlanError
 from pipeline.project_paths import PROJECT_ROOT, resolve_project_path
 from pipeline.project_context import validate_project_path
 from pipeline.runner import load_config, resume_pipeline, run_pipeline
+from pipeline.opencode.settings import selected_executor
 
 AGENT_NAME = "agents-pipeline"
 AGENT_VERSION = "0.2.0"
@@ -284,13 +285,14 @@ class _SessionState:
 
     __slots__ = (
         "session_id", "cwd", "cancelled", "used", "mode", "project_path",
-        "progress", "progress_lock", "queue_ticket", "resume_spec"
+        "progress", "progress_lock", "queue_ticket", "resume_spec", "cancellation"
     )
 
     def __init__(self, session_id: str, cwd: str) -> None:
         self.session_id = session_id
         self.cwd = cwd
         self.cancelled = False
+        self.cancellation = threading.Event()
         self.used = False
         self.mode = "new_project"
         self.project_path: Optional[str] = None
@@ -363,7 +365,7 @@ class PipelineAgent:
         client_info: Any = None,
         **kwargs: Any,
     ) -> InitializeResponse:
-        return InitializeResponse(
+        response = InitializeResponse(
             protocol_version=protocol_version,
             agent_capabilities=AgentCapabilities(
                 field_meta={
@@ -395,6 +397,12 @@ class PipelineAgent:
             ),
             agent_info=Implementation(name=AGENT_NAME, version=AGENT_VERSION),
         )
+        if selected_executor(self.config) == "opencode_agent":
+            metadata = response.agent_capabilities.field_meta["agents-pipeline"]
+            metadata.pop("runResume", None)
+            metadata["executor"] = "opencode_agent"
+            metadata["supportedModes"] = ["existing_project"]
+        return response
 
     async def new_session(
         self,
@@ -483,6 +491,7 @@ class PipelineAgent:
                 except asyncio.CancelledError:
                     interrupted = True
                     state.cancelled = True
+                    state.cancellation.set()
 
         acquired = False
         token: Optional[contextvars.Token[Optional[Callable[[str], None]]]] = None
@@ -506,6 +515,7 @@ class PipelineAgent:
                       lambda update: self._apply_pipeline_progress(state, update),
                       state.project_path,
                       state.resume_spec,
+                      state.cancellation,
                 )
             )
             success, interrupted = await _wait_for_pipeline(pipeline_task)
@@ -541,7 +551,9 @@ class PipelineAgent:
                 self._set_progress(state, status="cancelled", phase="completed", outcome="cancelled")
                 await self._send_message(
                     session_id,
-                    "\n🛑 Session was cancelled (best-effort; run may have completed anyway).\n",
+                    ("\n🛑 Native assignment cancelled; partial edits are preserved.\n"
+                     if selected_executor(self.config) == "opencode_agent" else
+                     "\n🛑 Session was cancelled (best-effort; run may have completed anyway).\n"),
                 )
                 response = PromptResponse(stop_reason="cancelled")
             else:
@@ -644,6 +656,7 @@ class PipelineAgent:
         progress: Callable[[dict[str, object]], None],
         existing_project_path: Optional[str] = None,
         resume_spec: Optional[dict[str, Any]] = None,
+        cancellation: Optional[threading.Event] = None,
     ) -> Optional[bool]:
         """
         Runs on an executor thread (via asyncio.to_thread). Wraps
@@ -657,6 +670,7 @@ class PipelineAgent:
         session_update was already sent).
         """
         try:
+            native_options = {"cancellation": cancellation} if selected_executor(self.config) == "opencode_agent" else {}
             if resume_spec is not None:
                 return resume_pipeline(
                     self.config,
@@ -666,13 +680,14 @@ class PipelineAgent:
                     existing_project_path=existing_project_path,
                 )
             if existing_project_path is None:
-                return run_pipeline(self.config, user_input=user_input, label=label, progress=progress)
+                return run_pipeline(self.config, user_input=user_input, label=label, progress=progress, **native_options)
             return run_pipeline(
                 self.config,
                 user_input=user_input,
                 label=label,
                 progress=progress,
                 existing_project_path=existing_project_path,
+                **native_options,
             )
         except MasterPlanError as e:
             print(f"⚠️  MasterAgent failed to produce a valid plan: {e}\n")
@@ -717,6 +732,7 @@ class PipelineAgent:
         state = self._sessions.get(session_id)
         if state is not None:
             state.cancelled = True
+            state.cancellation.set()
             self._set_progress(state, cancel_requested=True)
 
     # ── optional Agent protocol methods: minimal/default handling ───────
@@ -817,6 +833,8 @@ class PipelineAgent:
             return {"sessionId": session_id, "mode": mode, "projectPath": project_path}
 
         if method == "agents-pipeline/run/resume":
+            if selected_executor(self.config) != "legacy":
+                raise acp.RequestError.method_not_found("Native OpenCode resume is not yet supported")
             session_id = params.get("sessionId", params.get("session_id"))
             if not isinstance(session_id, str):
                 raise acp.RequestError.invalid_params({"sessionId": "required string"})

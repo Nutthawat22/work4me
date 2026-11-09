@@ -121,6 +121,16 @@ def validate_config(config: dict) -> list[str]:
     # pipeline.*
     pipeline_cfg = config.get("pipeline")
     if isinstance(pipeline_cfg, dict):
+        from pipeline.opencode.settings import OpenCodeSettings, selected_executor
+        try:
+            executor = selected_executor(config)
+            OpenCodeSettings.load(pipeline_cfg.get("opencode"))
+            if executor == "opencode_agent":
+                for name in ("litellm_url", "litellm_key"):
+                    if not isinstance(config.get(name), str) or not config[name].strip():
+                        errors.append(f"{name} must be non-empty for opencode_agent")
+        except ValueError as error:
+            errors.append(str(error))
         for key, expected_type in REQUIRED_PIPELINE_KEYS.items():
             if key not in pipeline_cfg:
                 errors.append(f"Missing required key: pipeline.{key}")

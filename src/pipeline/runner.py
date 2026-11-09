@@ -39,6 +39,7 @@ from pipeline.project_context import (
 )
 from pipeline.state import AgentResult, FailReport, TaskAttempt, ValidationResult, WorkItem
 from pipeline.static_validator import StaticValidator
+from pipeline.opencode.settings import OpenCodeSettings, selected_executor
 from pipeline.testing_handoff import write_testing_handoff
 from pipeline.resume import (
     PIPELINE_SCHEMA_VERSION,
@@ -335,6 +336,13 @@ def _finalize_pipeline_run(
 
     try:
         manifest["published_files"] = _published_file_snapshot(config, run_dir, project_root)
+        if manifest.get("executor") == "opencode_agent" and result:
+            from pipeline.opencode.records import digest
+            if digest(manifest["published_files"]) != manifest.get("source_digest"):
+                result = False
+                run_failed = True
+                manifest.update(status="failed", failure_reason="source_changed_during_finalization",
+                                validation_status="stale")
     except Exception as error:
         run_failed = True
         result = False
@@ -480,6 +488,9 @@ def _finalize_pipeline_run(
                 "validation_status": manifest.get("validation_status", "not_completed"),
                 "external_testing_status": manifest.get("external_testing_status", "pending"),
                 "testing_handoff_status": manifest["testing_handoff_status"],
+                **({"executor": "opencode_agent", "failure_reason": manifest.get("failure_reason"),
+                    "needs_input": manifest.get("needs_input", [])}
+                   if manifest.get("executor") == "opencode_agent" else {}),
             })
         except Exception as error:
             logging.exception(
@@ -499,6 +510,7 @@ def run_pipeline(
     progress: Callable[[dict[str, object]], None] | None = None,
     existing_project_path: str | None = None,
     resume_request: ResumeRequest | None = None,
+    cancellation=None,
 ) -> bool:
     """
     Run one full pipeline pass end-to-end (run-dir creation -> decompose
@@ -536,6 +548,11 @@ def run_pipeline(
     """
     if (user_input is None) == (work_items is None):
         raise ValueError("run_pipeline requires exactly one of user_input or work_items")
+    executor = selected_executor(config)
+    if executor == "opencode_agent":
+        OpenCodeSettings.load(config["pipeline"].get("opencode"))
+        if existing_project_path is None or work_items is not None or resume_request is not None:
+            raise ValueError("opencode_agent currently requires a fresh existing_project free-text assignment; use legacy explicitly for other modes")
     if label is None:
         if user_input is None:
             raise ValueError("label is required when work_items is given")
@@ -551,6 +568,7 @@ def run_pipeline(
         if existing_project_path is not None or resume_request is not None:
             run_config = copy.deepcopy(config)
             pipeline_config = run_config["pipeline"]
+            pipeline_config.pop("_active_run_dir", None)
             if resume_request is not None:
                 requested_root = os.path.realpath(existing_project_path) if existing_project_path else None
                 if resume_request.project_root != requested_root:
@@ -559,14 +577,25 @@ def run_pipeline(
             if existing_project_path is not None:
                 runs_root = os.path.realpath(resolve_project_path(pipeline_config["runs_dir"]))
                 project_root = validate_project_path(existing_project_path, runs_root)
-                context, baseline = build_project_context(project_root, (runs_root,))
+                if executor == "opencode_agent":
+                    from pipeline.opencode.records import snapshot
+                    if Path(existing_project_path).is_symlink():
+                        raise ValueError("opencode_agent requires a project path without a root symlink")
+                    baseline = snapshot(Path(project_root))
+                    context = ""  # OpenCode explores sources through native tools.
+                else:
+                    context, baseline = build_project_context(project_root, (runs_root,))
                 if resume_request is not None and baseline != resume_request.published_files:
                     raise ResumeError("Existing project changed after resume preflight; refusing stale-source resume")
                 pipeline_config["_existing_project_path"] = project_root
                 pipeline_config["_existing_project_context"] = context
                 pipeline_config["_protected_run_root"] = runs_root
                 pipeline_config["_existing_project_baseline"] = baseline
-        result = _run_pipeline_body(run_config, user_input, work_items, label, progress)
+        if executor == "opencode_agent":
+            from pipeline.opencode.executor import run_opencode_body
+            result = run_opencode_body(run_config, user_input, label, progress, cancellation)
+        else:
+            result = _run_pipeline_body(run_config, user_input, work_items, label, progress)
         if not result:
             run_failed = True
     except BaseException as error:
@@ -620,6 +649,8 @@ def resume_pipeline(
     progress: Callable[[dict[str, object]], None] | None = None,
     existing_project_path: str | None = None,
 ) -> bool:
+    if selected_executor(config) != "legacy":
+        raise ResumeError("Native OpenCode resume is not yet supported; no existing operation was replayed")
     source_directory = resolve_resume_source(config, source_run)
     with resume_source_lock(config, source_directory):
         request = load_resume_request(

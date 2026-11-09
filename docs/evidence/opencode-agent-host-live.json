@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "mode": "configured_models",
+  "passed": true,
+  "terminal_reason": "completed",
+  "checks": {
+    "passing_static_receipt": true,
+    "independent_review": true,
+    "native_source_edit": true,
+    "implementation_result": true,
+    "cleanup": true,
+    "configured_model_routing": true,
+    "git_metadata_unchanged": true,
+    "original_checkout_unchanged": true
+  },
+  "native_sessions": 3,
+  "native_turns": 19,
+  "host": {
+    "actual_host_acp_client": true,
+    "host_code_manifest_schema": true,
+    "status_polls": 261,
+    "one_provider_assignment": true,
+    "captured_bytes": 262,
+    "stream_truncated": false,
+    "provider_source_fingerprint": "cbfea162317f763a8336671dd05dded60516cec7f24934c1ebeeac9d00ca40dc",
+    "provider_activation": "not_activated_fixture_only",
+    "host_client_sha256": "7231e7fb642aeb7db537cd84b476f13c1d6368e6b75b572f10c33d87328238a2"
+  }
+}

@@ -5,6 +5,14 @@ description: This skill guides agents integrating with or driving this repositor
 
 # Agents Pipeline ACP Client
 
+The configured `pipeline.executor` selects `legacy` (default) or the experimental
+`opencode_agent` path. Native OpenCode supports fresh existing-project assignments
+and handles worker/reviewer repair exchanges autonomously. Its edits happen in
+place; cancellation stops its owned runtime and preserves partial edits. Legacy
+publication/cancellation rules below apply to `legacy`. See [native executor
+setup and limits](docs/opencode-agent.md). The ACP handshake, outcome scope and
+host-owned artifacts remain the same for both executors.
+
 - From the repository root, start the server with its virtualenv Python and `src/pipeline/acp_server.py`. Keep stdin/stdout reserved for ACP JSON-RPC; the process communicates over stdio.
 - Follow the ACP handshake: `initialize`, then create a fresh `new_session` for each run, then send exactly one `prompt` containing free text. Non-text prompt blocks are ignored; inline any file contents as text.
 - For existing-project edits, call `conn.ext_method("agents-pipeline/session/configure", {"sessionId": session_id, "mode": "existing_project", "projectPath": "/absolute/server/path/to/project"})` after `new_session` and before `prompt`. The path must exist on the server. Each complete, validated feature is published as a group using per-file replacements and best-effort rollback; feature-wide publication is not atomic, later task/run failures do not undo earlier successful features, and rollback failures may leave partial edits. Inspect `changes.json`.

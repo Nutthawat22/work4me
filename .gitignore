@@ -17,6 +17,8 @@ app/
 !/tests/pipeline/test_static_validation_pipeline.py
 !/tests/pipeline/test_task_ownership_retry.py
 !/tests/pipeline/test_feature_publication.py
+!/tests/pipeline/test_opencode_runtime.py
+!/tests/pipeline/test_opencode_executor.py
 !/tests/specialists/
 !/tests/specialists/test_file_delivery.py
 !/tests/specialists/test_existing_project_edits.py

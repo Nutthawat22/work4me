@@ -303,6 +303,8 @@ def load_resume_request(
         raise ResumeError("Resume task ids must be unique")
     runs_root, source_run_dir = _resolve_source_run(config, run_reference)
     manifest = _read_json(os.path.join(source_run_dir, "manifest.json"), MAX_MANIFEST_BYTES)
+    if manifest.get("executor", "legacy") != "legacy":
+        raise ResumeError("Legacy selective resume cannot import a native OpenCode execution ledger")
     if manifest.get("status") not in {
         "failed", "validation_failed", "validation_passed_external_testing_pending"
     }:

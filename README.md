@@ -9,6 +9,11 @@ pip install -r requirements.txt
 
 ## Run
 
+The default `legacy` executor supports the entry points below. The experimental
+`pipeline.executor: "opencode_agent"` path supports existing-project ACP work,
+with native OpenCode workers, independent review and automatic static repair.
+See [OpenCode executor](docs/opencode-agent.md) for setup, evidence and rollout limits.
+
 From the repository root:
 
 - REPL: `python src/pipeline/runner.py`

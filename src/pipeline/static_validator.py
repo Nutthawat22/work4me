@@ -303,6 +303,8 @@ class StaticValidator:
         staged_deletions: Set[str] | None = None,
         dependency_files: Mapping[str, str] | None = None,
         contracts_complete: bool = True,
+        candidate_files: Set[str] | None = None,
+        candidate_contracts: list[dict[str, str]] | None = None,
     ) -> ValidationResult:
         project_root = config["pipeline"].get("_existing_project_path")
         existing_project = bool(project_root)
@@ -417,7 +419,7 @@ class StaticValidator:
                     continue
                 add_error(relative, "Expected owned file is missing", expected[key])
 
-        if existing_project:
+        if existing_project and candidate_files is None:
             baseline = config["pipeline"].get("_existing_project_baseline")
             if isinstance(baseline, dict):
                 protected_root = config["pipeline"].get("_protected_run_root")
@@ -428,7 +430,20 @@ class StaticValidator:
                     if relative.casefold() not in item_by_path:
                         add_error(relative, "Existing-project change is outside planned file ownership")
 
-        if existing_project or staged_files is not None:
+        if candidate_files is not None:
+            # Native execution discovers its scope while working. Check the
+            # supervisor's actual bounded snapshot, without manufacturing a
+            # legacy ownership plan or trusting a worker's reported file list.
+            project_files = []
+            for path in sorted(candidate_files):
+                relative = normalize_relative_path(path)
+                if _has_symlink_component(root, relative):
+                    add_error(relative, "Candidate path is a symbolic link")
+                elif not os.path.isfile(os.path.join(root, relative)):
+                    add_error(relative, "Candidate snapshot file is missing")
+                else:
+                    project_files.append(relative)
+        elif existing_project or staged_files is not None:
             project_files = [
               path for path in expected_files.values()
               if (
@@ -613,7 +628,7 @@ class StaticValidator:
         source_paths = set(project_files)
         source_paths.update((dependency_files or {}).keys())
         source_paths.update((staged_files or {}).keys())
-        if existing_project:
+        if existing_project and candidate_files is None:
             source_paths.update(
                 path for path in _walk_files(root)
                 if Path(path).suffix.lower() in JS_SOURCE_SUFFIXES
@@ -622,7 +637,7 @@ class StaticValidator:
                     for part in ("secret", "credential", "private_key", ".env")
                 )
             )
-        else:
+        elif not existing_project:
             for area_key in ("output_dir", "tests_dir"):
                 try:
                     area = normalize_relative_path(config["pipeline"][area_key])
@@ -684,6 +699,10 @@ class StaticValidator:
         if not contract_inventory:
             contract_inventory = assigned_contracts
         contracts_by_key = {**contract_inventory, **assigned_contracts}
+        contracts_by_key.update({
+            (contract["name"], contract["declaration"]): contract
+            for contract in candidate_contracts or []
+        })
         if snapshot_over_budget:
             typescript_result = {
                 "status": "unsupported",
@@ -699,7 +718,9 @@ class StaticValidator:
                 typescript_sources,
                 list(contracts_by_key.values()),
                 require_all_contracts=contracts_complete,
-                required_contract_names={name for name, _ in assigned_contracts},
+                required_contract_names={name for name, _ in assigned_contracts} | {
+                    contract["name"] for contract in candidate_contracts or []
+                },
             )
 
         typescript_status = str(typescript_result.get("status", "unsupported"))

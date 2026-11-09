@@ -1,0 +1,174 @@
+# Experimental OpenCode executor
+
+Set `pipeline.executor` to `opencode_agent` in the existing provider config to
+use the new pipeline. The default remains `legacy`. The new executor supports
+fresh **existing-project ACP assignments**; standalone creation, handoff
+ingestion and selective/native resume require the explicit legacy path for now.
+It never falls back after an agent failure or replays an uncertain prompt.
+
+The ACP entry point and host contract are unchanged. Configure the supplied Code
+worktree with `agents-pipeline/session/configure`, submit the approved request
+once, and poll `agents-pipeline/run/status`. Work4Me leaves edits uncommitted;
+the host owns its stage artifacts, Git delivery and approval checkpoints.
+
+## Workflow
+
+The native coordinator explores the source and registers cohesive tasks. Its
+trusted MCP tools delegate native workers, run static validation, and obtain an
+independent read-only review. Findings return directly to the coordinator,
+which continues the same worker task for repairs. No human relay is needed for
+ordinary implementation, review or debugging.
+
+OpenCode owns repository tools and model/tool turns. Python owns the smallest
+necessary scheduling boundary: one writer, stable task ids, policy, lifecycle,
+limits and delivery evidence. Files are discovered during implementation; there
+is no response framing or model-generated source map.
+
+The supervisor permits completion only when every registered task completed,
+approved AC references have task claims, and the actual current candidate has a
+passing static receipt and an accepted independent review of the current task
+ledger. Source changes invalidate earlier evidence. Denied native `read`, `glob`,
+`grep`, and `list` calls are recorded with bounded path diagnostics and may recover
+within the same session and existing budgets. External-directory exploration is
+explicitly allowed at both agent and session level, without a permission prompt.
+Worker edit permissions allow only the assigned workspace. Denials for other
+tools, scope violations, incomplete operations, exhausted limits and required
+artifact or cleanup failures cannot produce a successful ACP assignment.
+
+## Configuration and boundaries
+
+Install exactly **OpenCode 1.19.0** on the provider process's PATH. Models use
+the existing `litellm_url` / `litellm_key`: `models.design.model` coordinates;
+`models.specialist.model` implements and reviews in separate sessions. Existing
+model entries retain `provider: "acp"` for config compatibility; native model
+traffic uses the managed server's configured gateway.
+
+Merge these fields into `pipeline` in your existing config:
+
+```json
+{
+  "executor": "opencode_agent",
+  "opencode": {
+    "wall_timeout_s": 7200,
+    "startup_timeout_s": 60,
+    "request_timeout_s": 60,
+    "max_steps": 40,
+    "max_session_rollovers": 2,
+    "max_tasks": 12,
+    "max_worker_attempts": 3,
+    "max_sessions": 30,
+    "max_operations": 96,
+    "max_coordinator_turns": 3
+  }
+}
+```
+
+All limits have validated finite upper bounds. Unknown options, including cost
+or token budget settings that cannot yet be enforced, are rejected. Usage is
+reported from native observations; unavailable pricing/cost remains null.
+Assignments default to a two-hour wall deadline (`7200` seconds), configurable up
+to four hours (`14400`). Runtime startup and local API requests each default to
+60 seconds; API polling does not wait for model generation. Each model call has
+a 10-minute total-duration timeout (`600000` milliseconds), with header and
+idle-stream limits also set to 10 minutes. The assignment deadline and cancellation
+can stop work earlier. ACP callers should allow the configured assignment duration
+plus cleanup time; the trial launcher adds 120 seconds. For the default deadline,
+the host's ACP stage profile should use `timeout_s: 7320` or higher.
+Native failures retain a bounded error message, status and
+retryability when supplied, with configured credentials redacted; headers and raw
+request/response bodies are not saved as error fields.
+
+If an idle native session reports HTTP 400 specifically because the model rejects
+assistant message prefill, the supervisor continues the current assignment in a
+fresh session. The handoff includes the original instructions, current task
+statuses and changed-file paths; the candidate files remain in place. The fresh
+session must inspect existing work and submit its own typed report. Each turn
+allows two rollovers by default (`max_session_rollovers`, range 0–5; 0 disables
+recovery), within the existing assignment deadline and total session budget.
+Worker continuation stays in the same attempt; repair-attempt and completion
+checks still apply. Journal session links and prompt recovery records identify
+the transition. Other errors and uncertain submissions retain their existing
+failure/reconciliation behavior. This recovery is available while the managed
+runtime is alive; it does not restore sessions after application shutdown.
+
+To exercise this recovery with the installed OpenCode binary and a local fake
+gateway (no paid model calls):
+
+```bash
+venv/bin/python tools/opencode_agent_probe.py --prefill-recovery --out output/opencode-prefill-recovery/evidence.json
+```
+
+Initial policy is static-only: native read/search/edit tools, no project shell,
+runtime tests/builds, installs, web tools, interactive questions or native task
+delegation. Coordinator/reviewer sessions cannot edit. A private trusted MCP
+bridge carries task operations and typed reports. Project/global OpenCode
+configuration, plugins, external MCP, formatters and LSP are not imported.
+Native agents may read and search relevant files outside the workspace; this
+includes other local projects. Existing `.env` and generated/vendor read exclusions
+still apply. Workers may edit only within the assigned workspace, with protected
+paths excluded; permitting external exploration does not grant external writes.
+
+The [runtime experiment](opencode-agent-phase0.md) found upstream isolation
+defects. Preflight rejects project/ancestor OpenCode controls, accessible
+symlinks and hard-linked/non-regular source files. The static-only snapshot is
+limited to 20,000 entries, 2 MiB per file and 32 MiB in total; generated/vendor
+directories are excluded and denied to source tools. These are explicit initial
+limitations, not silent source omissions. Native Git is disabled inside the
+child to preserve host Git metadata. Capability controls are not an
+operating-system sandbox.
+
+Cancellation stops the owned runtime process group and waits for teardown;
+partial edits are preserved. A separate trusted lifetime guard also stops native
+and MCP children if the outer ACP process is forcibly killed. Trusted static analysis has its own bounded
+30-second subprocess limit and can delay cancellation teardown. Durable native
+resume and recovery after loss of the outer ACP process remain deferred.
+
+## Artifacts and host result
+
+Each run stores `execution/plan.json` (native schema 1), `journal.json`, source
+digests, sanitized policy/settings, native message observations, review receipts
+and `report.json`. Native plans are distinct from legacy `design/plan.json`.
+Static receipts remain under `validation/results/`. Shared finalization writes
+`changes.json`, the testing handoff, `implementation-result.json` and run index.
+Every task keeps its `T-001` id and original logical work-item key through repairs.
+Reported task file paths come from observed edits and the final source snapshot.
+
+ACP schema 2 reports `outcome: passed` for the completed implementation and
+`pipeline_outcome: validation_passed_external_testing_pending` separately.
+Result schema 1 keeps declared AC coverage, `lint: not_run` and `unit_tests: null`.
+Status keeps `tasks_total` as registered logical tasks and started/completed
+counts as worker attempts; repairs can make completed attempts exceed the total.
+Native sessions and model turns have separate `native_sessions` / `native_turns`
+fields. Concise ACP text stays separate from bounded native run observations.
+Static/review success does not imply runtime test success. Missing essential
+requirements can fail with `needs_input` details; the current host does not
+negotiate an interactive provider continuation.
+
+## Verification and rollout
+
+Run the regression suite with:
+
+```sh
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 venv/bin/python -m pytest -q tests
+```
+
+Real-binary fixtures use disposable sources, never an active project:
+
+```sh
+venv/bin/python tools/opencode_agent_probe.py --out /tmp/opencode-agent.json
+venv/bin/python tools/opencode_agent_probe.py \
+  --host-root /home/nutthawat/web-sdlc-proposal --out /tmp/opencode-host.json
+```
+
+Add `--live` to use the configured models with a 180-second assignment budget.
+The deterministic fixture introduces a cross-file TypeScript defect, verifies
+its failed static receipt, repairs the same task, and obtains a fresh review.
+The host fixture uses its actual ACP client and Code-manifest schema against a
+disposable Git worktree. It does not activate a provider or accept a real host
+SDLC stage. [Recorded evidence](opencode-agent-milestone.md) distinguishes these
+checks from the later production gates in the [migration plan](opencode-agent-migration-plan.md).
+
+Before using this checkout through the host, refresh its existing `bind: git`
+provider activation after source/skill changes. Host activation, isolated runtime
+checks, durable native resume, other entry modes and default cutover remain
+separate gated work. The legacy executor remains available for those modes.

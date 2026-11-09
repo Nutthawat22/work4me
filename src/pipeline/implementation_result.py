@@ -20,6 +20,9 @@ def write_implementation_result(config: dict, run_dir: str, manifest: dict) -> s
     WorkItem ids remain in plan.json; deterministic T- ids are the host's view.
     ACP's terminal outcome remains the authority for whether the run completed.
     """
+    if manifest.get("executor") == "opencode_agent":
+        from pipeline.opencode.delivery import write_native_implementation_result
+        return write_native_implementation_result(config, run_dir, manifest)
     plan_path = os.path.join(run_dir, "design", "plan.json")
     try:
         with open(plan_path, encoding="utf-8") as source:
