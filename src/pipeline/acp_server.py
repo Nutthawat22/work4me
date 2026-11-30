@@ -60,12 +60,14 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
+import copy
 import os
 import re
 import sys
 import threading
 import uuid
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -87,6 +89,7 @@ from pipeline.master import MasterPlanError
 from pipeline.project_paths import PROJECT_ROOT, resolve_project_path
 from pipeline.project_context import validate_project_path
 from pipeline.runner import load_config, resume_pipeline, run_pipeline
+from pipeline.opencode import git_delivery
 from pipeline.opencode.settings import selected_executor
 
 AGENT_NAME = "agents-pipeline"
@@ -285,7 +288,7 @@ class _SessionState:
 
     __slots__ = (
         "session_id", "cwd", "cancelled", "used", "mode", "project_path",
-        "progress", "progress_lock", "queue_ticket", "resume_spec", "cancellation"
+        "progress", "progress_lock", "queue_ticket", "resume_spec", "cancellation", "delivery"
     )
 
     def __init__(self, session_id: str, cwd: str) -> None:
@@ -322,10 +325,12 @@ class _SessionState:
             "max_attempts": None,
               "mode": "new_project",
             "project_path": None,
+            "delivery": {"mode": "working_tree", "branch": None, "commits": [], "head": None, "uncommitted": None},
         }
         self.progress_lock = threading.Lock()
         self.queue_ticket: Optional[_RunTicket] = None
         self.resume_spec: Optional[dict[str, Any]] = None
+        self.delivery: Optional[dict[str, Any]] = None  # session/configure delivery options
 
 
 class PipelineAgent:
@@ -516,6 +521,7 @@ class PipelineAgent:
                       state.project_path,
                       state.resume_spec,
                       state.cancellation,
+                      state.delivery,
                 )
             )
             success, interrupted = await _wait_for_pipeline(pipeline_task)
@@ -639,12 +645,53 @@ class PipelineAgent:
                 else:
                     state.progress["current_task"] = None
 
+    def _delivery_options(self, params: dict[str, Any], project_path: str) -> dict[str, Any]:
+        """Validate deliveryMode, branch, commitPrefix and deadline from session/configure."""
+        mode = params.get("deliveryMode", "working_tree")
+        if mode not in ("working_tree", "commit"):
+            raise acp.RequestError.invalid_params({"deliveryMode": "must be 'working_tree' or 'commit'"})
+        if mode == "commit" and selected_executor(self.config) != "opencode_agent":
+            raise acp.RequestError.invalid_params({"deliveryMode": "commit needs the opencode_agent executor"})
+        branch = params.get("branch")
+        if mode == "commit" and branch is None:
+            raise acp.RequestError.invalid_params({"branch": "required with deliveryMode 'commit'"})
+        if branch is not None:
+            if not isinstance(branch, str) or not branch:
+                raise acp.RequestError.invalid_params({"branch": "must be a non-empty string"})
+            try:
+                current = git_delivery.current_branch(Path(project_path))
+            except git_delivery.GitDeliveryError as error:
+                raise acp.RequestError.invalid_params({"branch": str(error)}) from error
+            if current != branch:
+                raise acp.RequestError.invalid_params(
+                    {"branch": f"project is on {current!r}, not {branch!r}"}
+                )
+        prefix = params.get("commitPrefix")
+        if prefix is not None and (
+            not isinstance(prefix, str) or not 1 <= len(prefix) <= 64 or "\n" in prefix or "\r" in prefix
+        ):
+            raise acp.RequestError.invalid_params({"commitPrefix": "must be 1-64 characters without a newline"})
+        deadline = params.get("deadline")
+        if deadline is not None:
+            try:
+                parsed = git_delivery.parse_deadline(deadline)
+            except (TypeError, ValueError) as error:
+                raise acp.RequestError.invalid_params(
+                    {"deadline": "must be ISO 8601 with an offset or Z"}
+                ) from error
+            if parsed <= datetime.now(timezone.utc):
+                raise acp.RequestError.invalid_params({"deadline": "must be in the future"})
+        return {"deliveryMode": mode, "branch": branch, "commitPrefix": prefix, "deadline": deadline}
+
     def _status_snapshot(self, state: _SessionState) -> dict[str, Any]:
         with state.progress_lock:
             snapshot = dict(state.progress)
             task = snapshot.get("current_task")
             if isinstance(task, dict):
                 snapshot["current_task"] = dict(task)
+            delivery = snapshot.get("delivery")
+            if isinstance(delivery, dict):
+                snapshot["delivery"] = {**delivery, "commits": [dict(item) for item in delivery["commits"]]}
         ticket = state.queue_ticket
         snapshot["queue_position"] = _RUN_QUEUE.position(ticket) if ticket is not None else None
         return snapshot
@@ -657,6 +704,7 @@ class PipelineAgent:
         existing_project_path: Optional[str] = None,
         resume_spec: Optional[dict[str, Any]] = None,
         cancellation: Optional[threading.Event] = None,
+        delivery: Optional[dict[str, Any]] = None,
     ) -> Optional[bool]:
         """
         Runs on an executor thread (via asyncio.to_thread). Wraps
@@ -681,8 +729,13 @@ class PipelineAgent:
                 )
             if existing_project_path is None:
                 return run_pipeline(self.config, user_input=user_input, label=label, progress=progress, **native_options)
+            config = self.config
+            if delivery is not None and native_options:
+                # Only the opencode_agent executor reads these (D3: legacy stays as it is).
+                config = copy.deepcopy(self.config)
+                config["pipeline"]["_delivery"] = dict(delivery)
             return run_pipeline(
-                self.config,
+                config,
                 user_input=user_input,
                 label=label,
                 progress=progress,
@@ -827,10 +880,15 @@ class PipelineAgent:
                 )
             except ValueError as error:
                 raise acp.RequestError.invalid_params({"projectPath": str(error)}) from error
+            delivery = self._delivery_options(params, project_path)
             state.mode = mode
             state.project_path = project_path
-            self._set_progress(state, mode=mode, project_path=project_path)
-            return {"sessionId": session_id, "mode": mode, "projectPath": project_path}
+            state.delivery = delivery
+            self._set_progress(state, mode=mode, project_path=project_path, delivery={
+                "mode": delivery["deliveryMode"], "branch": delivery["branch"],
+                "commits": [], "head": None, "uncommitted": None,
+            })
+            return {"sessionId": session_id, "mode": mode, "projectPath": project_path, **delivery}
 
         if method == "agents-pipeline/run/resume":
             if selected_executor(self.config) != "legacy":

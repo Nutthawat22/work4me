@@ -21,6 +21,7 @@ import uuid
 from pipeline.design_contracts import extract_typescript_contracts
 from pipeline.opencode.bridge import ControlService
 from pipeline.opencode.diagnostics import native_error_detail
+from pipeline.opencode import git_delivery
 from pipeline.opencode.policy import (
     COORDINATOR, REVIEWER, WORKER, RUNTIME_VERSION, build_runtime_config, protected_path,
 )
@@ -87,6 +88,13 @@ class NativeSupervisor:
         self.progress = progress
         self.cancellation = cancellation if cancellation is not None else threading.Event()
         self.deadline = time.monotonic() + self.settings.wall_timeout_s
+        # Set by the ACP session: deliveryMode, branch, commitPrefix, deadline.
+        self.delivery = config["pipeline"].get("_delivery")
+        self.delivery_result = None
+        if self.delivery and self.delivery.get("deadline"):
+            left = (git_delivery.parse_deadline(self.delivery["deadline"])
+                    - datetime.now(timezone.utc)).total_seconds() - git_delivery.DEADLINE_MARGIN_S
+            self.deadline = min(self.deadline, time.monotonic() + left)
         self.lock = threading.RLock()  # one writer, checker or reviewer, including concurrent MCP calls
         self.record_lock = threading.RLock()
         self.pending_reports: dict[str, dict] = {}
@@ -675,6 +683,8 @@ class NativeSupervisor:
         except (ValueError, OSError, OpenCodeError):
             passed = False
             self.fatal_reason = "unsafe_final_snapshot"
+        if self.delivery is not None:
+            passed = self._deliver(passed)
         for task in self.tasks:
             task["verified"] = passed
         report = {"schema_version": 1, "executor": "opencode_agent", "passed": passed,
@@ -685,10 +695,41 @@ class NativeSupervisor:
                   "review": self.reviews[-1] if self.reviews else None,
                   "usage": self._usage(), "cleanup": self.cleanup,
                   "policy_violations": self.policy_violations,
-                  "coordinator_report": coordinator_report}
+                  "coordinator_report": coordinator_report, "delivery": self.delivery_result}
         write_json(self.run_dir / "execution" / "report.json", report)
         self._save()
         return report
+
+    def _deliver(self, passed):
+        """Commit each task in plan order once the whole run passed (commit mode only)."""
+        mode, branch = self.delivery.get("deliveryMode", "working_tree"), self.delivery.get("branch")
+        commits = []
+        try:
+            if passed and mode == "commit":
+                current = git_delivery.current_branch(self.root)
+                if current != branch:
+                    raise git_delivery.GitDeliveryError(f"Branch changed to {current!r}; expected {branch!r}")
+                prefix = self.delivery.get("commitPrefix")
+                committed = set()
+                for task in self.tasks:
+                    # A path listed by two tasks goes in the first task's commit.
+                    paths = [path for path in dict.fromkeys(task["files"] + task["deleted_files"])
+                             if path not in committed]
+                    committed.update(paths)
+                    message = f"{task['id']}: {task['title']}"
+                    sha = git_delivery.commit_paths(self.root, paths, f"{prefix} {message}" if prefix else message)
+                    if sha is not None:
+                        commits.append({"task": task["id"], "sha": sha})
+        except git_delivery.GitDeliveryError as error:
+            passed = False
+            self.fatal_reason = "commit_failed"
+            self.failure_detail = str(error)
+        self.delivery_result = {"mode": mode, "branch": branch, "commits": commits,
+                                "head": git_delivery.head(self.root),
+                                "uncommitted": git_delivery.uncommitted(self.root)}
+        if self.progress is not None:
+            self.progress({"delivery": copy.deepcopy(self.delivery_result)})
+        return passed
 
 
 def run_opencode_body(config, request, label, progress=None, cancellation=None):
