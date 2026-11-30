@@ -24,6 +24,7 @@ _SRC_ROOT = str(_REPO_ROOT / "src")
 sys.path.insert(0, _SRC_ROOT)
 
 from pipeline.project_paths import PROJECT_ROOT, resolve_project_path
+from pipeline.user_home import real_home
 from pipeline.master import MasterAgent, MasterPlanError
 from pipeline.config_validation import validate_config
 from pipeline.dispatch import dispatch_work_items, CycleError
@@ -57,11 +58,24 @@ from specialists.providers import acp_client
 
 
 def load_config() -> tuple[dict, str]:
-    """Load configuration from ~/.config/Agents/config.json, falling back to
-    project root config.json. Returns (config, path_loaded_from)."""
-    config_home = os.path.expanduser("~/.config/Agents/config.json")
-    local = os.path.join(PROJECT_ROOT, "config.json")
-    path = config_home if os.path.exists(config_home) else local
+    """Load configuration; the first existing file wins: WORK4ME_CONFIG (no
+    fallback when set), $HOME/.config/Agents/config.json, the real user home's
+    copy, then project root config.json. Returns (config, path_loaded_from)."""
+    explicit = os.environ.get("WORK4ME_CONFIG")
+    if explicit is not None:
+        if not os.path.isabs(explicit) or not os.path.isfile(explicit):
+            raise FileNotFoundError(f"WORK4ME_CONFIG must be an absolute path to an existing file: {explicit}")
+        candidates = [explicit]
+    else:
+        config_home = os.path.expanduser("~/.config/Agents/config.json")
+        real = str(real_home() / ".config" / "Agents" / "config.json")
+        candidates = [config_home]
+        if real != config_home:
+            candidates.append(real)
+        candidates.append(os.path.join(PROJECT_ROOT, "config.json"))
+    path = next((candidate for candidate in candidates if os.path.exists(candidate)), None)
+    if path is None:
+        raise FileNotFoundError("No work4me config found; tried: " + ", ".join(candidates))
     with open(path, "r") as f:
         return json.load(f), path
 

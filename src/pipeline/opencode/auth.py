@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import stat
 
+from pipeline.user_home import expand_real_home
+
 
 def read_subscription_auth(path: Path) -> dict:
     """Validate without including credential values in errors."""
@@ -43,7 +45,7 @@ class SubscriptionAuth:
     """
 
     def __init__(self, path: str, workspace: Path):
-        self.path = Path(path).expanduser()
+        self.path = expand_real_home(path)
         if not self.path.is_absolute() or self.path.is_relative_to(workspace):
             raise ValueError("ChatGPT auth file must be absolute and outside the assigned workspace")
         if self.path.resolve().is_relative_to(workspace.resolve()):

@@ -48,8 +48,8 @@ class OpenCodeSettings:
         if settings.model_provider not in ("litellm", "chatgpt"):
             raise ValueError("pipeline.opencode.model_provider must be litellm or chatgpt")
         if settings.model_provider == "chatgpt":
-            from pathlib import Path
-            if not isinstance(settings.chatgpt_auth_file, str) or not Path(settings.chatgpt_auth_file).expanduser().is_absolute():
+            from pipeline.user_home import expand_real_home
+            if not isinstance(settings.chatgpt_auth_file, str) or not expand_real_home(settings.chatgpt_auth_file).is_absolute():
                 raise ValueError("pipeline.opencode.chatgpt_auth_file must be an absolute dedicated OpenCode OAuth file")
         elif settings.chatgpt_auth_file is not None:
             raise ValueError("chatgpt_auth_file requires model_provider=chatgpt")
