@@ -80,6 +80,11 @@ Report blocked with concrete needs_input only if essential requirements are miss
 bounded assignment cannot be completed. Report completed only after the status gate is clear.
 Call work4me_coordinator_report to submit your final typed report, then finish your turn.
 """
+COORDINATOR_NO_COMMANDS = "Runtime tests/builds, dependency installation, shell commands, commits and pushes are disabled."
+COORDINATOR_PROJECT_COMMANDS = (
+    "Workers may run install, test, lint and build commands through the project_commands tools;\n"
+    "you may not. Shell commands, commits and pushes are disabled."
+)
 
 
 class AssistantPrefillRejected(OpenCodeError):
@@ -101,6 +106,9 @@ class NativeSupervisor:
         self.delivery_result = None
         # Set by the ACP session: the stdio MCP server that runs project commands.
         self.project_commands = config["pipeline"].get("_project_commands")
+        self.coordinator_instructions = (
+            COORDINATOR_INSTRUCTIONS.replace(COORDINATOR_NO_COMMANDS, COORDINATOR_PROJECT_COMMANDS)
+            if self.project_commands else COORDINATOR_INSTRUCTIONS)
         if self.delivery and self.delivery.get("deadline"):
             left = (git_delivery.parse_deadline(self.delivery["deadline"])
                     - datetime.now(timezone.utc)).total_seconds() - git_delivery.DEADLINE_MARGIN_S
@@ -292,7 +300,7 @@ class NativeSupervisor:
                     "changes_since_assignment_start": summarize_project_changes(self.baseline, current),
                     "source_digest": digest(current),
                 }
-                instructions = COORDINATOR_INSTRUCTIONS if agent == COORDINATOR else ""
+                instructions = self.coordinator_instructions if agent == COORDINATOR else ""
                 approved_request = (
                     "" if self.request in original_prompt else "\nAPPROVED REQUEST:\n" + self.request
                 )
@@ -665,7 +673,7 @@ class NativeSupervisor:
                         if self.project_commands and mcp.get("project_commands", {}).get("status") != "connected":
                             raise OpenCodeError("project_commands MCP bridge failed to connect")
                         coordinator = self._session(COORDINATOR)
-                        prompt = COORDINATOR_INSTRUCTIONS + "\nAPPROVED REQUEST:\n" + self.request
+                        prompt = self.coordinator_instructions + "\nAPPROVED REQUEST:\n" + self.request
                         for turn in range(self.settings.max_coordinator_turns):
                             self._emit("planning" if turn == 0 else "repair")
                             coordinator_report = self._turn(coordinator, prompt, COORDINATOR, COORDINATOR_REPORT)

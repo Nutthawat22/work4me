@@ -67,6 +67,8 @@ def two_tasks(engine, monkeypatch):
             if self.worker_count == 1:
                 (self.root / "service.ts").write_text(
                     'import { Quote } from "./models";\nexport const quote: Quote = { total: 2, currency: "THB" };\n')
+                for name, text in engine.extra_files.items():
+                    (self.root / name).write_text(text)
             else:
                 (self.root / "currency.ts").write_text('export const currency = "THB";\n')
                 (self.root / "legacy.ts").unlink()
@@ -75,8 +77,27 @@ def two_tasks(engine, monkeypatch):
         def reviewer(self):
             return {"accepted": True, "summary": "Reviewed.", "findings": [], "limitations": []}
 
+    engine.extra_files = {}  # more files the first worker writes
     monkeypatch.setattr(executor, "OpenCodeRuntime", Runtime)
     return engine
+
+
+@pytest.fixture
+def no_identity(repo, tmp_path, monkeypatch):
+    """No identity in env, repo, global or system config; Git may not guess one."""
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+                "EMAIL", "GIT_CONFIG_GLOBAL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    git(repo, "config", "--unset", "user.name")
+    git(repo, "config", "--unset", "user.email")
+    git(repo, "config", "user.useConfigOnly", "true")
+    assert subprocess.run(["git", "-C", str(repo), "var", "GIT_COMMITTER_IDENT"], capture_output=True).returncode != 0
+    return home
 
 
 def run_commit(config, project, **options):
@@ -186,3 +207,77 @@ def test_configure_without_delivery_mode_keeps_working_tree(config, project, mon
                                   "head": None, "uncommitted": None}
     asyncio.run(agent.prompt(session_id=session_id, prompt=[acp.text_block("run")]))
     assert captured[0]["pipeline"]["_delivery"]["deliveryMode"] == "working_tree"
+
+
+# ── commit identity, staged and ignored files, branch change ───────────────
+
+@pytest.mark.parametrize("source, identity", [
+    ("none", "work4me <work4me@localhost>"),
+    ("env", "AI SDLC <ai-sdlc@localhost>"),
+    ("config", "Repo Owner <owner@example.test>"),
+])
+def test_commit_identity_falls_back_to_work4me_only_when_git_has_none(config, repo, no_identity, two_tasks,
+                                                                     monkeypatch, source, identity):
+    if source == "env":
+        for role in ("AUTHOR", "COMMITTER"):
+            monkeypatch.setenv(f"GIT_{role}_NAME", "AI SDLC")
+            monkeypatch.setenv(f"GIT_{role}_EMAIL", "ai-sdlc@localhost")
+    if source == "config":
+        git(repo, "config", "user.name", "Repo Owner")
+        git(repo, "config", "user.email", "owner@example.test")
+    baseline = git(repo, "rev-parse", "HEAD")
+    passed, report, delivery = run_commit(config, repo)
+
+    assert passed and len(delivery[0]["commits"]) == 2
+    assert git(repo, "log", "--format=%an <%ae>|%cn <%ce>", f"{baseline}..HEAD").splitlines() == [f"{identity}|{identity}"] * 2
+    # Git config is never written.
+    assert list(no_identity.iterdir()) == []
+    if source != "config":
+        assert subprocess.run(["git", "-C", str(repo), "config", "user.name"], capture_output=True).returncode == 1
+
+
+def test_a_file_someone_else_staged_stays_out_of_task_commits(config, repo, two_tasks):
+    (repo / "notes.md").write_text("Staged by a person.\n")
+    git(repo, "add", "notes.md")
+    baseline = git(repo, "rev-parse", "HEAD")
+    passed, report, delivery = run_commit(config, repo)
+
+    assert passed and len(delivery[0]["commits"]) == 2
+    committed = git(repo, "diff", "--name-only", baseline, "HEAD").splitlines()
+    assert "notes.md" not in committed
+    assert git(repo, "diff", "--cached", "--name-only") == "notes.md"
+    assert delivery[0]["uncommitted"] is True
+
+
+def test_a_new_gitignored_file_is_never_committed(config, repo, two_tasks):
+    (repo / ".gitignore").write_text("*.log\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore logs")
+    two_tasks.extra_files["debug.log"] = "local output\n"
+    baseline = git(repo, "rev-parse", "HEAD")
+    passed, report, delivery = run_commit(config, repo)
+
+    assert passed and len(delivery[0]["commits"]) == 2
+    assert "debug.log" in report["tasks"][0]["files"]  # the task did change it
+    assert (repo / "debug.log").exists()
+    assert "debug.log" not in git(repo, "diff", "--name-only", baseline, "HEAD").splitlines()
+    assert git(repo, "ls-files", "debug.log") == ""
+
+
+def test_a_branch_change_after_configure_fails_delivery_without_a_commit(config, repo, two_tasks):
+    baseline = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "-q", "-c", "ai/OTHER-1")  # after configure checked BRANCH
+    passed, report, delivery = run_commit(config, repo)
+
+    assert not passed and report["terminal_reason"] == "commit_failed"
+    assert git(repo, "rev-parse", "HEAD") == git(repo, "rev-parse", BRANCH) == baseline
+    assert delivery[0]["commits"] == [] and delivery[0]["head"] == baseline
+    assert git(repo, "branch", "--show-current") == "ai/OTHER-1"
+
+
+def test_configure_accepts_the_pipeline_deadline_form(config, repo, monkeypatch):
+    deadline = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(microsecond=0).isoformat()
+    assert deadline.endswith("+00:00") and len(deadline) == len("2026-12-01T05:00:00+00:00")
+    _, _, result = configure(config, monkeypatch, projectPath=str(repo), deliveryMode="commit", branch=BRANCH,
+                             deadline=deadline)
+    assert result["deliveryMode"] == "commit" and result["deadline"] == deadline

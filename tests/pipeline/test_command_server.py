@@ -105,6 +105,10 @@ def test_with_the_server_only_workers_may_run_commands_and_policy_hides_the_env(
                                   and '"pending": true' in text for text in worker_prompts)
     reviewer_prompts = [prompt["text"] for prompt in engine.prompts if prompt["agent"] == REVIEWER]
     assert reviewer_prompts and all("command results that workers report" in text for text in reviewer_prompts)
+    coordinator_prompts = [prompt["text"] for prompt in engine.prompts if prompt["agent"] == COORDINATOR]
+    assert coordinator_prompts and all(
+        "Workers may run install, test, lint and build commands through the project_commands tools;\nyou may not."
+        in text and "Runtime tests/builds" not in text for text in coordinator_prompts)
 
 
 def test_without_the_server_config_and_prompts_stay_as_today(config, project, engine):
@@ -117,6 +121,10 @@ def test_without_the_server_config_and_prompts_stay_as_today(config, project, en
     assert "Do not execute project commands, install dependencies, commit, or push." in policy["agent"][WORKER]["prompt"]
     for prompt in engine.prompts:
         assert "project_commands" not in prompt["text"]
+    coordinator_prompts = [prompt["text"] for prompt in engine.prompts if prompt["agent"] == COORDINATOR]
+    assert coordinator_prompts and all(
+        "Runtime tests/builds, dependency installation, shell commands, commits and pushes are disabled." in text
+        for text in coordinator_prompts)
     assert all(prompt["text"].endswith("Runtime tests remain pending; do not invent results.")
                for prompt in engine.prompts if prompt["agent"] == WORKER)
 
