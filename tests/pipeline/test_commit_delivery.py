@@ -236,7 +236,9 @@ def test_commit_identity_falls_back_to_work4me_only_when_git_has_none(config, re
         assert subprocess.run(["git", "-C", str(repo), "config", "user.name"], capture_output=True).returncode == 1
 
 
-def test_a_file_someone_else_staged_stays_out_of_task_commits(config, repo, two_tasks):
+def test_a_file_someone_else_staged_stays_out_of_task_commits(config, repo, two_tasks, monkeypatch):
+    # The person stages it after the run's clean-worktree check.
+    monkeypatch.setattr(NativeSupervisor, "_refuse_dirty_worktree", lambda self: None)
     (repo / "notes.md").write_text("Staged by a person.\n")
     git(repo, "add", "notes.md")
     baseline = git(repo, "rev-parse", "HEAD")
@@ -273,6 +275,53 @@ def test_a_branch_change_after_configure_fails_delivery_without_a_commit(config,
     assert git(repo, "rev-parse", "HEAD") == git(repo, "rev-parse", BRANCH) == baseline
     assert delivery[0]["commits"] == [] and delivery[0]["head"] == baseline
     assert git(repo, "branch", "--show-current") == "ai/OTHER-1"
+
+
+# ── a dirty worktree before the run ─────────────────────────────────────────
+
+def test_commit_mode_refuses_a_dirty_worktree_before_opencode_starts(config, repo, two_tasks):
+    git(repo, "mv", "legacy.ts", "renamed.ts")  # staged rename
+    (repo / "service.ts").write_text("// left over from a failed run\n")
+    for number in range(21):
+        (repo / f"left-{number:02}.ts").write_text("export {};\n")
+    baseline = git(repo, "rev-parse", "HEAD")
+    passed, report, delivery = run_commit(config, repo)
+
+    assert not passed and not report["passed"] and report["terminal_reason"] == "dirty_worktree"
+    assert two_tasks.instances == [] and report["tasks"] == []  # OpenCode never started
+    assert git(repo, "rev-parse", "HEAD") == baseline
+    assert delivery[0]["commits"] == [] and delivery[0]["uncommitted"] is True
+    run = next(path for path in Path(config["pipeline"]["runs_dir"]).iterdir() if path.is_dir())
+    journal = json.loads((run / "execution" / "journal.json").read_text())
+    assert journal["failure_reason"] == "dirty_worktree"
+    detail = journal["failure_detail"]
+    named = detail.split(": ", 1)[1].rsplit(" and ", 1)[0].split(", ")
+    assert len(named) == 20 and detail.endswith(" and 3 more")
+    assert {"renamed.ts", "service.ts", "left-00.ts"} <= set(named)
+    assert all(path in {"renamed.ts", "service.ts"} or path.startswith("left-") for path in named)  # paths only
+    manifest = json.loads((run / "manifest.json").read_text())
+    assert manifest["failure_reason"] == "dirty_worktree"
+
+
+def test_working_tree_mode_still_runs_on_a_dirty_worktree(config, repo, two_tasks):
+    (repo / "notes.md").write_text("Left by a person.\n")
+    baseline = git(repo, "rev-parse", "HEAD")
+    passed, report, delivery = run_commit(config, repo, deliveryMode="working_tree", branch=None)
+
+    assert passed and report["terminal_reason"] == "completed" and two_tasks.instances
+    assert git(repo, "rev-parse", "HEAD") == baseline
+    assert delivery[0]["mode"] == "working_tree" and delivery[0]["commits"] == []
+
+
+def test_commit_mode_runs_on_a_clean_worktree_with_only_ignored_files(config, repo, two_tasks):
+    (repo / ".gitignore").write_text("*.log\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore logs")
+    (repo / "local.log").write_text("ignored output\n")
+    passed, report, delivery = run_commit(config, repo)
+
+    assert passed and report["terminal_reason"] == "completed" and two_tasks.instances
+    assert len(delivery[0]["commits"]) == 2
 
 
 def test_configure_accepts_the_pipeline_deadline_form(config, repo, monkeypatch):

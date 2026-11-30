@@ -36,6 +36,8 @@ from pipeline.project_paths import resolve_project_path
 from pipeline.run_paths import create_run_dir, write_manifest
 from pipeline.static_validator import StaticValidator
 
+DIRTY_PATHS_SHOWN = 20  # a dirty_worktree failure names at most this many paths
+
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -610,6 +612,7 @@ class NativeSupervisor:
         coordinator_report = None
         monitor_stop = threading.Event()
         try:
+            self._refuse_dirty_worktree()
             with ControlService(self.dispatch) as control:
                 runtime_config = build_runtime_config(
                     self.root, gateway_url=self.config.get("litellm_url", ""), api_key=self.config.get("litellm_key", ""),
@@ -737,6 +740,23 @@ class NativeSupervisor:
         write_json(self.run_dir / "execution" / "report.json", report)
         self._save()
         return report
+
+    def _refuse_dirty_worktree(self):
+        """Commit mode starts only on a clean worktree; else stop before OpenCode or the control service starts."""
+        if not self.delivery or self.delivery.get("deliveryMode") != "commit":
+            return
+        try:
+            paths = git_delivery.dirty_paths(self.root)
+        except git_delivery.GitDeliveryError as error:
+            raise OpenCodeError(f"Could not check the worktree before commit mode: {error}") from error
+        if not paths:
+            return
+        self.cleanup = {"runtime_stopped": True, "control_service_stopped": True}  # nothing was started
+        self.fatal_reason = "dirty_worktree"
+        more = f" and {len(paths) - DIRTY_PATHS_SHOWN} more" if len(paths) > DIRTY_PATHS_SHOWN else ""
+        self.failure_detail = ("Commit mode needs a clean worktree; uncommitted paths: "
+                               + ", ".join(paths[:DIRTY_PATHS_SHOWN]) + more)
+        raise OpenCodeError(self.failure_detail)
 
     def _deliver(self, passed):
         """Commit each task in plan order once the whole run passed (commit mode only)."""

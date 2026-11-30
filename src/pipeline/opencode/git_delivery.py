@@ -89,6 +89,22 @@ def uncommitted(root: Path) -> bool | None:
         return None
 
 
+def dirty_paths(root: Path) -> list[str]:
+    """Paths `git status --porcelain` lists (ignored files do not count); raises GitDeliveryError."""
+    fields = _checked(root, "status", "--porcelain", "-z").split("\0")
+    paths: list[str] = []
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        paths.append(entry[3:])
+        if {"R", "C"} & set(entry[:2]):
+            index += 1  # -z puts a rename's or copy's source path in the next field
+    return paths
+
+
 def parse_deadline(value: str) -> datetime:
     """ISO 8601 with an offset or `Z`; raises ValueError otherwise."""
     if not isinstance(value, str):
