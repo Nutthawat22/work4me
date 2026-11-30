@@ -42,6 +42,14 @@ def now():
 
 
 EXPLORATION_TOOLS = frozenset({"read", "glob", "grep", "list"})
+# OpenCode names an MCP tool <server>_<tool>. Only the worker may call these.
+PROJECT_COMMAND_TOOLS = ("project_commands_request_project_command", "project_commands_run_project_command")
+PROJECT_COMMANDS_WORKER_RULES = (
+    "Run install, test, lint and build commands only with project_commands_request_project_command(argv, reason), "
+    "then project_commands_run_project_command(command_request_id); never use a shell. "
+    'A reply with "pending": true means a person must approve the command: note it in your report and go on. '
+    "Report each command's exit code as the tool returned it; do not invent results."
+)
 
 
 def tool_record(part):
@@ -91,6 +99,8 @@ class NativeSupervisor:
         # Set by the ACP session: deliveryMode, branch, commitPrefix, deadline.
         self.delivery = config["pipeline"].get("_delivery")
         self.delivery_result = None
+        # Set by the ACP session: the stdio MCP server that runs project commands.
+        self.project_commands = config["pipeline"].get("_project_commands")
         if self.delivery and self.delivery.get("deadline"):
             left = (git_delivery.parse_deadline(self.delivery["deadline"])
                     - datetime.now(timezone.utc)).total_seconds() - git_delivery.DEADLINE_MARGIN_S
@@ -191,7 +201,8 @@ class NativeSupervisor:
             if auth is not None:
                 private.extend(auth.secrets())
             runtime_config = getattr(self.runtime, "config", {})
-            private.extend(runtime_config.get("mcp", {}).get("work4me", {}).get("environment", {}).values())
+            for server in ("work4me", "project_commands"):
+                private.extend(runtime_config.get("mcp", {}).get(server, {}).get("environment", {}).values())
             http = getattr(self.runtime, "_http", None)
             if http is not None and isinstance(http.auth, tuple):
                 private.append(http.auth[1])
@@ -469,7 +480,8 @@ class NativeSupervisor:
                 f"APPROVED REQUEST:\n{self.request}\nREGISTERED TASK:\n{json.dumps(task)}\n"
                 f"COORDINATOR BRIEF:\n{brief}\n"
                 "Call work4me_worker_report with your typed report, then finish your turn. "
-                "Runtime tests remain pending; do not invent results."
+                + (PROJECT_COMMANDS_WORKER_RULES if self.project_commands else
+                   "Runtime tests remain pending; do not invent results.")
             ), WORKER, WORKER_REPORT)
             with self.record_lock:
                 task["status"] = report["status"]
@@ -516,7 +528,9 @@ class NativeSupervisor:
             "Independently inspect the actual candidate source against the full approved request. "
             "Read the changed files and relevant interfaces, check task and AC claims for omissions. "
             "You are read-only and independent of the workers. Never infer runtime/test success. "
-            "Reject concrete defects and incomplete requirements with actionable findings. "
+            + ("You may use command results that workers report from the project_commands tools; "
+               "never guess a result no worker reported. " if self.project_commands else "")
+            + "Reject concrete defects and incomplete requirements with actionable findings. "
             "An accepted review must have no findings. Call work4me_review_report with your verdict, then finish your turn.\n"
             f"APPROVED REQUEST:\n{self.request}\nTASKS:\n{json.dumps(self.tasks)}\n"
             f"ACTUAL CHANGES:\n{json.dumps(changes)}\nSTATIC RECEIPTS:\n{json.dumps(self.validations[-1:])}"
@@ -600,10 +614,24 @@ class NativeSupervisor:
                 runtime_config["agent"][COORDINATOR]["permission"].update({"work4me_" + name: "allow" for name in coordinator_tools})
                 runtime_config["agent"][WORKER]["permission"]["work4me_worker_report"] = "allow"
                 runtime_config["agent"][REVIEWER]["permission"]["work4me_review_report"] = "allow"
+                if self.project_commands:
+                    server = self.project_commands
+                    runtime_config["mcp"]["project_commands"] = {
+                        "type": "local", "command": [server["command"], *server["args"]],
+                        "environment": dict(server["env"]), "enabled": True,
+                    }
+                    worker = runtime_config["agent"][WORKER]
+                    worker["permission"].update({name: "allow" for name in PROJECT_COMMAND_TOOLS})
+                    worker["prompt"] = worker["prompt"].replace(
+                        "Do not execute project commands, install dependencies, commit, or push.",
+                        "Run project commands only through the project_commands tools; never use a shell, "
+                        "commit, or push.")
                 sanitized = copy.deepcopy(runtime_config)
                 if self.settings.model_provider == "litellm":
                     sanitized["provider"]["litellm"]["options"]["apiKey"] = "<private>"
                 sanitized["mcp"]["work4me"]["environment"] = {"control": "private-loopback"}
+                if "project_commands" in sanitized["mcp"]:
+                    sanitized["mcp"]["project_commands"]["environment"] = {"values": "private"}
                 self.policy_digest = digest(sanitized)
                 write_json(self.run_dir / "execution" / "policy.json", sanitized)
                 write_json(self.run_dir / "execution" / "settings.json", self.settings.public())
@@ -634,6 +662,8 @@ class NativeSupervisor:
                         mcp = self.runtime.request("GET", "/mcp")
                         if mcp.get("work4me", {}).get("status") != "connected":
                             raise OpenCodeError("Trusted coordinator MCP bridge failed to connect")
+                        if self.project_commands and mcp.get("project_commands", {}).get("status") != "connected":
+                            raise OpenCodeError("project_commands MCP bridge failed to connect")
                         coordinator = self._session(COORDINATOR)
                         prompt = COORDINATOR_INSTRUCTIONS + "\nAPPROVED REQUEST:\n" + self.request
                         for turn in range(self.settings.max_coordinator_turns):

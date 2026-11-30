@@ -80,6 +80,7 @@ from acp.schema import (
     AgentCapabilities,
     Implementation,
     InitializeResponse,
+    McpServerStdio,
     NewSessionResponse,
     PromptResponse,
     TextContentBlock,
@@ -288,7 +289,8 @@ class _SessionState:
 
     __slots__ = (
         "session_id", "cwd", "cancelled", "used", "mode", "project_path",
-        "progress", "progress_lock", "queue_ticket", "resume_spec", "cancellation", "delivery"
+        "progress", "progress_lock", "queue_ticket", "resume_spec", "cancellation", "delivery",
+        "project_commands",
     )
 
     def __init__(self, session_id: str, cwd: str) -> None:
@@ -331,6 +333,29 @@ class _SessionState:
         self.queue_ticket: Optional[_RunTicket] = None
         self.resume_spec: Optional[dict[str, Any]] = None
         self.delivery: Optional[dict[str, Any]] = None  # session/configure delivery options
+        self.project_commands: Optional[dict[str, Any]] = None  # new_session stdio MCP server
+
+
+def _project_commands_server(servers: Optional[list[Any]]) -> Optional[dict[str, Any]]:
+    """Keep the stdio MCP server named project_commands; ignore the others.
+
+    The name work4me is the executor's own control server, so it is refused.
+    Error text never holds the server's env values.
+    """
+    kept: Optional[dict[str, Any]] = None
+    for server in servers or []:
+        name = getattr(server, "name", None)
+        if name == "work4me":
+            raise acp.RequestError.invalid_params({"mcpServers": "the server name 'work4me' is reserved"})
+        if name != "project_commands" or not isinstance(server, McpServerStdio):
+            continue
+        if kept is not None:
+            raise acp.RequestError.invalid_params({"mcpServers": "only one project_commands server is allowed"})
+        if not os.path.isabs(server.command):
+            raise acp.RequestError.invalid_params({"mcpServers": "project_commands command must be an absolute path"})
+        kept = {"command": server.command, "args": list(server.args),
+                "env": {item.name: item.value for item in server.env}}
+    return kept
 
 
 class PipelineAgent:
@@ -416,8 +441,11 @@ class PipelineAgent:
         mcp_servers: Optional[list[Any]] = None,
         **kwargs: Any,
     ) -> NewSessionResponse:
+        project_commands = _project_commands_server(mcp_servers)
         session_id = uuid.uuid4().hex
-        self._sessions[session_id] = _SessionState(session_id, cwd)
+        state = _SessionState(session_id, cwd)
+        state.project_commands = project_commands
+        self._sessions[session_id] = state
         return NewSessionResponse(session_id=session_id)
 
     async def prompt(
@@ -522,6 +550,7 @@ class PipelineAgent:
                       state.resume_spec,
                       state.cancellation,
                       state.delivery,
+                      state.project_commands,
                 )
             )
             success, interrupted = await _wait_for_pipeline(pipeline_task)
@@ -705,6 +734,7 @@ class PipelineAgent:
         resume_spec: Optional[dict[str, Any]] = None,
         cancellation: Optional[threading.Event] = None,
         delivery: Optional[dict[str, Any]] = None,
+        project_commands: Optional[dict[str, Any]] = None,
     ) -> Optional[bool]:
         """
         Runs on an executor thread (via asyncio.to_thread). Wraps
@@ -730,10 +760,13 @@ class PipelineAgent:
             if existing_project_path is None:
                 return run_pipeline(self.config, user_input=user_input, label=label, progress=progress, **native_options)
             config = self.config
-            if delivery is not None and native_options:
+            if native_options and (delivery is not None or project_commands is not None):
                 # Only the opencode_agent executor reads these (D3: legacy stays as it is).
                 config = copy.deepcopy(self.config)
-                config["pipeline"]["_delivery"] = dict(delivery)
+                if delivery is not None:
+                    config["pipeline"]["_delivery"] = dict(delivery)
+                if project_commands is not None:
+                    config["pipeline"]["_project_commands"] = copy.deepcopy(project_commands)
             return run_pipeline(
                 config,
                 user_input=user_input,
