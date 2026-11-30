@@ -208,7 +208,7 @@ def test_pipeline_never_installs_or_executes_generated_project_code(
         existing_project_path=str(project) if existing_project else None,
     )
 
-    run_dir = next((tmp_path / "runs").iterdir())
+    run_dir = next(path for path in (tmp_path / "runs").iterdir() if path.is_dir())
     handoff = json.loads((run_dir / "testing-handoff.json").read_text())
     assert result is True
     assert dispatch_calls == [1]

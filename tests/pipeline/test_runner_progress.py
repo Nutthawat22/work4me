@@ -106,7 +106,7 @@ def test_run_pipeline_reports_attempt_progress_and_pending_external_tests(tmp_pa
     assert updates[-1]["validation_status"] == "passed"
     assert updates[-1]["external_testing_status"] == "pending"
 
-    run_dir = next((tmp_path / "runs").iterdir())
+    run_dir = next(path for path in (tmp_path / "runs").iterdir() if path.is_dir())
     manifest = json.loads((run_dir / "manifest.json").read_text())
     assert manifest["status"] == "validation_passed_external_testing_pending"
     assert manifest["testing_handoff_status"] == "written"

@@ -105,7 +105,7 @@ def test_validation_failure_is_recorded_and_still_tears_down(tmp_path, monkeypat
         _config(tmp_path), work_items=[_work_item()], label="invalid syntax"
     ) is False
     assert teardown_spy == [True]
-    run_dir = next((tmp_path / "runs").iterdir())
+    run_dir = next(path for path in (tmp_path / "runs").iterdir() if path.is_dir())
     manifest = json.loads((run_dir / "manifest.json").read_text())
     result = json.loads((run_dir / "validation/results/attempt-1.json").read_text())
     assert manifest["status"] == "validation_failed"
@@ -123,7 +123,7 @@ def test_unexpected_exception_still_writes_handoff_and_tears_down(tmp_path, monk
         runner.run_pipeline(_config(tmp_path), work_items=[_work_item()], label="exception")
 
     assert teardown_spy == [True]
-    run_dir = next((tmp_path / "runs").iterdir())
+    run_dir = next(path for path in (tmp_path / "runs").iterdir() if path.is_dir())
     manifest = json.loads((run_dir / "manifest.json").read_text())
     assert manifest["status"] == "failed"
     assert manifest["failure_reason"] == "pipeline_exception"
