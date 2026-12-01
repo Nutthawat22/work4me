@@ -21,6 +21,8 @@ import uuid
 from pipeline.design_contracts import extract_typescript_contracts
 from pipeline.opencode.bridge import ControlService
 from pipeline.opencode.diagnostics import native_error_detail
+from pipeline.opencode.request_contract import ARTIFACT_OWNERSHIP, approved_ac_ids, validate_request
+from pipeline.opencode.permissions import EDIT_TOOLS, edit_targets, workspace_edit_allowed
 from pipeline.opencode.policy import (
     COORDINATOR, REVIEWER, WORKER, RUNTIME_VERSION, build_runtime_config, protected_path,
 )
@@ -52,6 +54,9 @@ def tool_record(part):
     if record["name"] in EXPLORATION_TOOLS and isinstance(inputs, dict):
         keys = ("path", "filePath", "pattern") if record["name"] == "glob" else ("path", "filePath")
         record["input"] = {key: inputs[key][:1024] for key in keys if isinstance(inputs.get(key), str)}
+    elif record["name"] in EDIT_TOOLS:
+        targets = edit_targets(record["name"], inputs)
+        record["input"] = {"paths": targets or [], "paths_complete": targets is not None}
     return record
 
 
@@ -77,6 +82,14 @@ class AssistantPrefillRejected(OpenCodeError):
     """A completed native request rejected specifically for assistant prefill."""
 
 
+class NativeModelTimedOut(OpenCodeError):
+    """A terminal model timeout observed after the native session became idle."""
+
+
+class MissingNativeReport(OpenCodeError):
+    """An idle, completed native turn did not submit a valid typed report."""
+
+
 class NativeSupervisor:
     def __init__(self, config, request, run_dir, *, progress=None, cancellation=None):
         self.config = config
@@ -97,9 +110,12 @@ class NativeSupervisor:
         self.reviews: list[dict] = []
         self.messages: dict[str, dict] = {}
         self.policy_violations: list[dict] = []
+        self.report_recoveries: list[dict] = []
+        self.review_clarifications: list[dict] = []
         self.baseline = snapshot(self.root)
         self.current = self.baseline
-        self.approved_acs = sorted(set(re.findall(r"\bAC-\d+\b", request)))
+        validate_request(request)
+        self.approved_acs = approved_ac_ids(request, config["pipeline"].get("_approved_ac_ids"))
         self.contracts = extract_typescript_contracts(request, "approved ACP request")
         self.runtime: OpenCodeRuntime | None = None
         self.fatal_reason: str | None = None
@@ -124,6 +140,8 @@ class NativeSupervisor:
                 "failure_reason": self.fatal_reason, "cleanup": self.cleanup,
                 "failure_detail": self.failure_detail,
                 "policy_violations": self.policy_violations,
+                "report_recoveries": self.report_recoveries,
+                "review_clarifications": self.review_clarifications,
             })
 
     def _active(self):
@@ -132,7 +150,7 @@ class NativeSupervisor:
         if time.monotonic() >= self.deadline:
             raise OpenCodeError("Assignment wall deadline exhausted")
         if self.fatal_reason:
-            raise OpenCodeError("Assignment stopped after an incomplete native operation")
+            raise OpenCodeError(self.failure_detail or f"Assignment stopped: {self.fatal_reason}")
 
     def _emit(self, phase, task=None):
         if self.progress is None:
@@ -203,26 +221,30 @@ class NativeSupervisor:
                 continue
             if len(self.messages) >= self.settings.max_sessions * self.settings.max_steps * self.settings.max_coordinator_turns:
                 raise OpenCodeError("Native message observation budget exhausted")
+            native_tools = [part for part in message.get("parts", []) if part.get("type") == "tool"]
             self.messages[message_id] = {
                 "id": message_id, "session_id": info.get("sessionID"),
                 "agent": info.get("agent"), "model_id": info.get("modelID"),
                 "time": {key: info["time"][key] for key in ("created", "completed") if key in info.get("time", {})},
                 "tokens": info.get("tokens"), "observed_runtime_cost": info.get("cost"),
                 "finish": info.get("finish"), "error": (info.get("error") or {}).get("name"),
-                "tools": [tool_record(part) for part in message.get("parts", []) if part.get("type") == "tool"],
+                "tools": [tool_record(part) for part in native_tools],
             }
             if info.get("error"):
                 self.messages[message_id]["error_detail"] = self._native_error(info["error"])
-            for tool in self.messages[message_id]["tools"]:
+            for part, tool in zip(native_tools, self.messages[message_id]["tools"]):
                 if tool["status"] == "error" and re.search(r"permission|denied|not allowed", tool["error"], re.IGNORECASE):
-                    # OpenCode already blocked the access. A denied read/search
-                    # can recover inside the same native turn and its budgets.
-                    recoverable = tool["name"] in EXPLORATION_TOOLS
+                    targets = edit_targets(tool["name"], part.get("state", {}).get("input"))
+                    safe_edit = info.get("agent") == WORKER and workspace_edit_allowed(targets, self.root)
+                    recoverable = tool["name"] in EXPLORATION_TOOLS or safe_edit
                     self.policy_violations.append({"message_id": message_id, "session_id": info.get("sessionID"),
                                                    "tool": tool["name"], "error": tool["error"],
                                                    "input": tool.get("input", {}), "recoverable": recoverable})
                     if not recoverable:
                         self.fatal_reason = "native_policy_violation"
+                        self.failure_detail = f"Native permission policy blocked {tool['name']} for " + (
+                            ", ".join(targets) if targets else "unverified targets"
+                        )
         write_json(self.run_dir / "execution" / "native-messages.json", list(self.messages.values()))
 
     def _latest_session(self, session_id):
@@ -236,11 +258,21 @@ class NativeSupervisor:
         original_prompt = prompt
         for rollover in range(self.settings.max_session_rollovers + 1):
             try:
-                return self._turn_once(session_id, prompt, agent, schema)
-            except AssistantPrefillRejected as error:
+                return self._reported_turn(session_id, prompt, agent, schema)
+            except (AssistantPrefillRejected, NativeModelTimedOut) as error:
+                timed_out = isinstance(error, NativeModelTimedOut)
+                reason = "native_model_timeout" if timed_out else "assistant_prefill_rejected"
+                label = "Native model timeout" if timed_out else "Assistant-prefill"
+                if timed_out and agent == COORDINATOR:
+                    with self.record_lock:
+                        if any(op["kind"] == "tool" and op["state"] in ("running", "incomplete")
+                               for op in self.operations):
+                            raise OpenCodeError(
+                                "Native model timeout recovery refused: coordinator operation is unresolved"
+                            ) from error
                 if rollover >= self.settings.max_session_rollovers:
                     raise OpenCodeError(
-                        f"Assistant-prefill session rollover budget exhausted: {error}"
+                        f"{label} session rollover budget exhausted: {error}"
                     ) from error
                 self._active()
                 current = self._snapshot()  # refuse recovery after protected writes
@@ -249,7 +281,7 @@ class NativeSupervisor:
                 with self.record_lock:
                     previous["superseded_by"] = replacement
                     self.sessions[-1].update(continued_from=session_id,
-                                             rollover_reason="assistant_prefill_rejected")
+                                             rollover_reason=reason)
                     for operation in reversed(self.operations):
                         if operation["kind"] == "prompt" and operation["session_id"] == session_id:
                             operation["recovery_session_id"] = replacement
@@ -277,12 +309,17 @@ class NativeSupervisor:
                 approved_request = (
                     "" if self.request in original_prompt else "\nAPPROVED REQUEST:\n" + self.request
                 )
+                cause = (
+                    "The previous native model request ended with a confirmed timeout and its session is idle. "
+                    if timed_out else
+                    "The previous session stopped after the gateway rejected OpenCode's assistant prefill at its step limit. "
+                )
                 prompt = (
                     instructions + original_prompt + approved_request + "\n\nFRESH SESSION CONTINUATION:\n"
-                    "The previous session stopped after the gateway rejected OpenCode's assistant "
-                    "prefill at its step limit. Continue the same assignment in the existing workspace. "
+                    + cause + "Continue the same assignment in the existing workspace. "
                     "Earlier edits are still on disk; inspect them before editing and complete only "
                     "the remaining work. Do not reset the candidate or repeat completed work. "
+                    "Keep existing task ids and registrations; register only missing work. "
                     "The original instructions and all permissions still apply. Task statuses are "
                     "supervisor observations, not proof of correctness. Submit a fresh typed report; "
                     "earlier reports do not complete this turn. Validation/review gates still apply.\n"
@@ -291,7 +328,41 @@ class NativeSupervisor:
                 session_id = replacement
                 self._emit("session_recovery")
 
-    def _turn_once(self, session_id, prompt, agent, schema):
+    def _reported_turn(self, session_id, prompt, agent, schema):
+        report_tool = {COORDINATOR: "coordinator_report", WORKER: "worker_report", REVIEWER: "review_report"}[agent]
+        for repair in range(self.settings.max_report_repairs + 1):
+            try:
+                if repair:
+                    baseline = self._snapshot()
+                    result = self._turn_once(session_id, prompt, agent, schema, report_only=True)
+                    if self._snapshot() != baseline:
+                        raise OpenCodeError("Report-only recovery changed source; acceptance refused")
+                    return result
+                return self._turn_once(session_id, prompt, agent, schema)
+            except MissingNativeReport as error:
+                if repair >= self.settings.max_report_repairs:
+                    raise MissingNativeReport(f"{error}; typed-report repair budget exhausted") from error
+                self._active()
+                if agent == COORDINATOR and any(
+                    op["kind"] == "tool" and op["state"] in ("running", "incomplete") for op in self.operations
+                ):
+                    raise OpenCodeError("Report recovery refused: coordinator operation is unresolved") from error
+                self.report_recoveries.append({"session_id": session_id, "agent": agent,
+                                               "repair": repair + 1, "reason": str(error),
+                                               "source_digest": digest(self._snapshot()), "created_at": now()})
+                self._save()
+                self._emit("report_recovery")
+                prompt = (
+                    "REPORT SUBMISSION ONLY: your previous turn ended without an accepted typed report. "
+                    "Do not repeat implementation, task registration, delegation, checks or other side effects. "
+                    f"Call work4me_{report_tool} now using this exact schema, then finish: "
+                    + json.dumps(schema) + "\nValidation feedback: " + str(error)
+                    + "\nUse your actual prior work and findings; do not invent evidence. "
+                    "If unable to establish a verdict, submit a truthful blocked worker/coordinator report "
+                    "or a rejected review identifying the unresolved verification."
+                )
+
+    def _turn_once(self, session_id, prompt, agent, schema, *, report_only=False):
         self._active()
         assert self.runtime is not None
         # Match the pinned runtime's sortable native identifier shape.
@@ -300,7 +371,7 @@ class NativeSupervisor:
         operation = {"id": message_id, "kind": "prompt", "session_id": session_id,
                      "agent": agent, "state": "submitting", "created_at": now()}
         report_tool = {COORDINATOR: "coordinator_report", WORKER: "worker_report", REVIEWER: "review_report"}[agent]
-        pending = {"message_id": message_id, "session_id": session_id, "report": None}
+        pending = {"message_id": message_id, "session_id": session_id, "report": None, "validation_error": None, "report_only": report_only}
         with self.record_lock:
             self.operations.append(operation)
             self.pending_reports[report_tool] = pending
@@ -329,6 +400,7 @@ class NativeSupervisor:
                 self._active()
                 messages = self.runtime.request("GET", f"/session/{session_id}/message")
                 self._observe_messages(messages)
+                self._active()
                 answers = [message for message in messages if message.get("info", {}).get("parentID") == message_id
                            and message.get("info", {}).get("role") == "assistant"]
                 statuses = self.runtime.request("GET", "/session/status")
@@ -346,9 +418,23 @@ class NativeSupervisor:
                             and "does not support assistant message prefill" in detail.get("message", "").lower()
                             else OpenCodeError
                         )
+                        if (detail["name"] == "UnknownError"
+                                and detail.get("message", "").strip() == "The operation timed out."
+                                and all(part.get("state", {}).get("status") in ("completed", "error")
+                                        for part in answer.get("parts", []) if part.get("type") == "tool")):
+                            error_type = NativeModelTimedOut
                         raise error_type(f"Native {detail['name']}: {detail.get('message', 'no error message supplied')}")
                     if info.get("time", {}).get("completed"):
                         value = pending["report"]
+                        if value is None:
+                            if any(part.get("state", {}).get("status") not in ("completed", "error")
+                                   for part in answer.get("parts", []) if part.get("type") == "tool"):
+                                raise OpenCodeError("Report recovery refused: native tool execution is unresolved")
+                            detail = pending.get("validation_error")
+                            raise MissingNativeReport(
+                                f"Native {agent} ended without submitting work4me_{report_tool}"
+                                + (f"; last submission was rejected: {detail}" if detail else "")
+                            )
                         try:
                             validate(value, schema, "native report")
                         except ValueError as error:
@@ -358,9 +444,9 @@ class NativeSupervisor:
                             self._save()
                         return value
                 self.cancellation.wait(0.2)
-        except BaseException:
+        except BaseException as error:
             with self.record_lock:
-                operation.update(state="incomplete", finished_at=now())
+                operation.update(state="report_missing" if isinstance(error, MissingNativeReport) else "incomplete", finished_at=now())
                 self._save()
             raise
 
@@ -369,7 +455,14 @@ class NativeSupervisor:
             # The writer lease is held while a worker runs. Report submission
             # must use its own short lock, or the worker would wait on itself.
             self._active()
-            validate(arguments, REPORT_TOOLS[name], "native report")
+            try:
+                validate(arguments, REPORT_TOOLS[name], "native report")
+            except ValueError as error:
+                with self.record_lock:
+                    pending = self.pending_reports.get(name)
+                    if pending is not None:
+                        pending["validation_error"] = str(error)
+                raise
             with self.record_lock:
                 pending = self.pending_reports.get(name)
                 if pending is None or pending["report"] is not None:
@@ -382,6 +475,8 @@ class NativeSupervisor:
             return {"accepted": True, "session_id": pending["session_id"]}
         with self.lock:
             self._active()
+            if any(pending.get("report_only") and pending["report"] is None for pending in self.pending_reports.values()):
+                raise ValueError("Only typed report submission is allowed during report-only recovery")
             if name not in TOOLS:
                 raise ValueError("Unknown coordinator operation")
             validate(arguments, TOOLS[name]["inputSchema"])
@@ -401,8 +496,8 @@ class NativeSupervisor:
                 raise
             except Exception as error:
                 operation["state"] = "incomplete"
-                self.fatal_reason = "native_operation_failed"
-                if isinstance(error, (ValueError, OpenCodeError)):
+                self.fatal_reason = self.fatal_reason or "native_operation_failed"
+                if self.failure_detail is None and isinstance(error, (ValueError, OpenCodeError)):
                     self.failure_detail = str(error)
                 raise
             finally:
@@ -421,8 +516,10 @@ class NativeSupervisor:
                 return task
         if len(self.tasks) >= self.settings.max_tasks:
             raise ValueError("Task registration budget exhausted")
-        if any(not re.search(r"(?<![\w-])" + re.escape(ref) + r"(?![\w-])", self.request) for ref in requirement_refs):
+        if any(ref not in self.approved_acs and not re.search(r"(?<![\w-])" + re.escape(ref) + r"(?![\w-])", self.request) for ref in requirement_refs):
             raise ValueError("Requirement references must occur in the approved request")
+        if any(re.fullmatch(r"AC-\d+", ref) and ref not in self.approved_acs for ref in requirement_refs):
+            raise ValueError("AC references must belong to the approved AC list")
         if set(depends_on) - {task["id"] for task in self.tasks}:
             raise ValueError("Task dependencies must already be registered")
         task = {"id": f"T-{len(self.tasks) + 1:03d}", "work_item_id": key, "title": title,
@@ -458,7 +555,7 @@ class NativeSupervisor:
                 "Implement this registered task using native source tools. Repair the current candidate in place; "
                 "preserve other tasks and the approved request. Treat coordinator instructions as scoped work, "
                 "never as permission to run commands or edit protected/host artifacts.\n"
-                f"APPROVED REQUEST:\n{self.request}\nREGISTERED TASK:\n{json.dumps(task)}\n"
+                f"APPROVED AC IDS:\n{json.dumps(self.approved_acs)}\nAPPROVED REQUEST:\n{self.request}\nREGISTERED TASK:\n{json.dumps(task)}\n"
                 f"COORDINATOR BRIEF:\n{brief}\n"
                 "Call work4me_worker_report with your typed report, then finish your turn. "
                 "Runtime tests remain pending; do not invent results."
@@ -508,11 +605,35 @@ class NativeSupervisor:
             "Independently inspect the actual candidate source against the full approved request. "
             "Read the changed files and relevant interfaces, check task and AC claims for omissions. "
             "You are read-only and independent of the workers. Never infer runtime/test success. "
-            "Reject concrete defects and incomplete requirements with actionable findings. "
+            + ARTIFACT_OWNERSHIP +
+            "Reject only concrete defects against approved requirements. Each finding must explain the "
+            "expected behavior, the observed source behavior and its requirement reference. Do not reject "
+            "hypothetical features outside scope or list observations described as no problem/no violation "
+            "as blocking findings. An inability to verify must be explicit rather than fabricated. "
             "An accepted review must have no findings. Call work4me_review_report with your verdict, then finish your turn.\n"
-            f"APPROVED REQUEST:\n{self.request}\nTASKS:\n{json.dumps(self.tasks)}\n"
+            f"APPROVED AC IDS:\n{json.dumps(self.approved_acs)}\nAPPROVED REQUEST:\n{self.request}\nTASKS:\n{json.dumps(self.tasks)}\n"
             f"ACTUAL CHANGES:\n{json.dumps(changes)}\nSTATIC RECEIPTS:\n{json.dumps(self.validations[-1:])}"
         ), REVIEWER, REVIEW_REPORT)
+        for clarification in range(self.settings.max_review_clarifications):
+            contradictory = (not report["accepted"] and (not report["findings"] or any(
+                re.search(r"\b(?:no problem|no (?:AC )?violation|not (?:an? )?(?:AC )?violation|no defect)\b",
+                          finding["message"], re.IGNORECASE) for finding in report["findings"]
+            )))
+            if not contradictory:
+                break
+            self.review_clarifications.append({"session_id": self._latest_session(session_id),
+                                                "attempt": clarification + 1, "original_report": report,
+                                                "source_digest": digest(before), "created_at": now()})
+            self._save()
+            report = self._turn(session_id, (
+                "Clarify your review verdict against the same unchanged candidate. A rejected verdict must "
+                "identify a concrete unsatisfied approved requirement with expected versus actual source behavior. "
+                "Your prior report has no findings or describes a finding as no problem/no violation. "
+                "Re-evaluate those observations; do not invent a defect merely to preserve rejection. "
+                "Accept only if the candidate satisfies the request; retain real unresolved defects. "
+                "Submit work4me_review_report with the clarified verdict, then finish. Prior report:\n"
+                + json.dumps(report)
+            ), REVIEWER, REVIEW_REPORT)
         after = self._snapshot()
         if before != after:
             raise OpenCodeError("Source changed during read-only review")
@@ -627,7 +748,9 @@ class NativeSupervisor:
                         if mcp.get("work4me", {}).get("status") != "connected":
                             raise OpenCodeError("Trusted coordinator MCP bridge failed to connect")
                         coordinator = self._session(COORDINATOR)
-                        prompt = COORDINATOR_INSTRUCTIONS + "\nAPPROVED REQUEST:\n" + self.request
+                        prompt = (COORDINATOR_INSTRUCTIONS + ARTIFACT_OWNERSHIP
+                                  + "\nAPPROVED AC IDS:\n" + json.dumps(self.approved_acs)
+                                  + "\nAPPROVED REQUEST:\n" + self.request)
                         for turn in range(self.settings.max_coordinator_turns):
                             self._emit("planning" if turn == 0 else "repair")
                             coordinator_report = self._turn(coordinator, prompt, COORDINATOR, COORDINATOR_REPORT)

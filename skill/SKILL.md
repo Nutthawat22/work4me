@@ -10,7 +10,7 @@ The configured `pipeline.executor` selects `legacy` (default) or the experimenta
 and handles worker/reviewer repair exchanges autonomously. Its edits happen in
 place; cancellation stops its owned runtime and preserves partial edits. Legacy
 publication/cancellation rules below apply to `legacy`. See [native executor
-setup and limits](docs/opencode-agent.md). The ACP handshake, outcome scope and
+setup and limits](../docs/opencode-agent.md). The ACP handshake, outcome scope and
 host-owned artifacts remain the same for both executors.
 
 - From the repository root, start the server with its virtualenv Python and `src/pipeline/acp_server.py`. Keep stdin/stdout reserved for ACP JSON-RPC; the process communicates over stdio.
@@ -24,15 +24,37 @@ host-owned artifacts remain the same for both executors.
 
 ## AI-SDLC external implementer
 
-Use the host's registered external-implementer route with `bind: git` for this
-checkout, so ignored runtime directories (`runs/`, `venv/`, `node_modules/`)
-are excluded from the skill fingerprint. Updated source/skill files require
-the host's provider activation to be refreshed. Resolve these executable
-and script paths against this registered skill directory before launching:
+<!-- ai-sdlc:work4me-managed-acp -->
+
+Register only this `skill/` directory with the host's external-implementer
+route using `bind: folder`. The server checkout and its runtime directories
+stay outside the skill package and its file-count limit.
+
+AI-SDLC recognizes the managed ACP marker above. Its worker owns the provider
+process, checks the server and runtime configuration, and retains the ACP
+state between Code attempts. The worker reads the implementation result and
+converts it into the Code artifacts. The launch details below also apply to
+standalone ACP clients.
+
+Resolve `AGENTS_ROOT` as the parent of the absolute registered skill directory
+supplied by the host (the directory containing this `SKILL.md`). Do not resolve
+it against the terminal's current working directory or the target project's
+Code worktree. Launch the server with:
 
 ```text
-venv/bin/python src/pipeline/acp_server.py
+Working directory: AGENTS_ROOT
+Executable: AGENTS_ROOT/venv/bin/python
+Argument: AGENTS_ROOT/src/pipeline/acp_server.py
 ```
+
+These are paths resolved by the caller, not literal strings to pass to the
+server. Confirm that the executable and script exist before launching; if
+either is missing, report the resolved path instead of guessing another root.
+Resolve documentation links relative to this skill directory as well.
+
+Edits inside the registered skill directory require the host's provider
+activation to be refreshed. Server source outside it is not fingerprinted;
+source edits alone do not invalidate that activation.
 
 Configure method: `agents-pipeline/session/configure`.
 Status method: `agents-pipeline/run/status`.
@@ -50,10 +72,10 @@ published file paths. Copy only its declared `ac_coverage`; it includes exact
 `lint` is `not_run` and `unit_tests` is null because this implementation pipeline
 does not execute generated code.
 
-The host session writes its own `tasks.md` and `code_manifest.json` in its Code
-output folder and the host creates its index. Use `delivery_mode: "working_tree"`
+The AI-SDLC worker writes `tasks.md`, `code_manifest.json`, and the index in its
+Code output folder. Use `delivery_mode: "working_tree"`
 and empty commit/PR values. For runtime evidence, require the separate isolated
 testing result. The retired greenfield Work4Me importer assumes older paths,
 console pass markers, and internal blocking tests; it is not the current bridge.
 
-For the complete protocol, configuration, status schema, cancellation behavior, and artifact layout, see [the ACP integration guide](docs/acp-integration.md). For task categories, file ownership, retries, and run-plan details, see [task planning and execution](docs/task-workflow.md).
+For the complete protocol, configuration, status schema, cancellation behavior, and artifact layout, see [the ACP integration guide](../docs/acp-integration.md). For task categories, file ownership, retries, and run-plan details, see [task planning and execution](../docs/task-workflow.md).

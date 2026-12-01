@@ -285,7 +285,7 @@ class _SessionState:
 
     __slots__ = (
         "session_id", "cwd", "cancelled", "used", "mode", "project_path",
-        "progress", "progress_lock", "queue_ticket", "resume_spec", "cancellation"
+        "progress", "progress_lock", "queue_ticket", "resume_spec", "cancellation", "approved_ac_ids"
     )
 
     def __init__(self, session_id: str, cwd: str) -> None:
@@ -296,6 +296,7 @@ class _SessionState:
         self.used = False
         self.mode = "new_project"
         self.project_path: Optional[str] = None
+        self.approved_ac_ids: Optional[list[str]] = None
         self.progress: dict[str, Any] = {
             "schema_version": 2,
             "session_id": session_id,
@@ -382,6 +383,7 @@ class PipelineAgent:
                                 "sessionId": "string",
                                 "mode": "existing_project",
                                 "projectPath": "absolute server-side path",
+                                "approvedAcIds": "optional AC-number array (opencode_agent)",
                             },
                         },
                         "runResume": {
@@ -516,6 +518,7 @@ class PipelineAgent:
                       state.project_path,
                       state.resume_spec,
                       state.cancellation,
+                      state.approved_ac_ids,
                 )
             )
             success, interrupted = await _wait_for_pipeline(pipeline_task)
@@ -657,6 +660,7 @@ class PipelineAgent:
         existing_project_path: Optional[str] = None,
         resume_spec: Optional[dict[str, Any]] = None,
         cancellation: Optional[threading.Event] = None,
+        approved_ac_ids: Optional[list[str]] = None,
     ) -> Optional[bool]:
         """
         Runs on an executor thread (via asyncio.to_thread). Wraps
@@ -671,6 +675,8 @@ class PipelineAgent:
         """
         try:
             native_options = {"cancellation": cancellation} if selected_executor(self.config) == "opencode_agent" else {}
+            if approved_ac_ids is not None:
+                native_options["approved_ac_ids"] = approved_ac_ids
             if resume_spec is not None:
                 return resume_pipeline(
                     self.config,
@@ -827,6 +833,16 @@ class PipelineAgent:
                 )
             except ValueError as error:
                 raise acp.RequestError.invalid_params({"projectPath": str(error)}) from error
+            approved = None
+            if "approvedAcIds" in params:
+                if selected_executor(self.config) != "opencode_agent":
+                    raise acp.RequestError.invalid_params({"approvedAcIds": "requires opencode_agent"})
+                from pipeline.opencode.request_contract import validate_ac_ids
+                try:
+                    approved = validate_ac_ids(params["approvedAcIds"])
+                except ValueError as error:
+                    raise acp.RequestError.invalid_params({"approvedAcIds": str(error)}) from error
+            state.approved_ac_ids = approved
             state.mode = mode
             state.project_path = project_path
             self._set_progress(state, mode=mode, project_path=project_path)

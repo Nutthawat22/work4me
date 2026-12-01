@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ def check_typescript(
     files: dict[str, str], contracts: list[dict[str, str]], *,
     require_all_contracts: bool = True,
     required_contract_names: set[str] | None = None,
+    node_executable: str | None = None,
 ) -> dict[str, Any]:
     if not files:
         return {"status": "not_applicable", "diagnostics": [], "imports": [], "contract_findings": [], "limitations": []}
@@ -37,9 +39,15 @@ def check_typescript(
     if not CHECKER_SCRIPT.is_file():
         return _unsupported("TypeScript checking is unsupported: trusted checker script is unavailable.")
 
+    node = node_executable or shutil.which("node")
+    if not node or (node_executable is not None and not Path(node_executable).is_absolute()):
+        return _unsupported(
+            "TypeScript checking is unsupported: Node is unavailable. Configure pipeline.typescript_node "
+            "with an absolute Node executable path for service jobs."
+        )
     try:
         completed = subprocess.run(
-            ["node", "--max-old-space-size=512", str(CHECKER_SCRIPT)],
+            [node, "--max-old-space-size=512", str(CHECKER_SCRIPT)],
             input=payload,
             text=True,
             capture_output=True,
@@ -48,8 +56,10 @@ def check_typescript(
             cwd=str(CHECKER_SCRIPT.parent),
             env={"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": ""},
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return _unsupported("TypeScript checking is unsupported: pinned Node/TypeScript tooling is missing or exceeded its 30-second limit.")
+    except subprocess.TimeoutExpired:
+        return _unsupported("TypeScript checking is unsupported: the trusted checker exceeded its 30-second limit.")
+    except OSError:
+        return _unsupported("TypeScript checking is unsupported: the configured Node executable could not be started.")
     if len(completed.stdout) > 1024 * 1024:
         return _unsupported("TypeScript checking is unsupported: checker output exceeded the 1 MiB result budget.")
     if completed.returncode != 0:

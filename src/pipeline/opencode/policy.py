@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 
 from pipeline.project_context import IGNORED_DIRECTORIES
+from pipeline.opencode.request_contract import ARTIFACT_OWNERSHIP
 
 RUNTIME_VERSION = "1.19.0"
 MODEL_TIMEOUT_MS = 600_000
@@ -34,6 +35,7 @@ def protected_path(relative: str) -> bool:
     parts = Path(relative).parts
     return any(
         fnmatchcase("/".join(parts[index:index + len(pattern.split('/'))]), pattern)
+        and not (pattern == ".env.*" and index == len(parts) - 1 and parts[index] == ".env.example")
         for pattern in PROTECTED_PATHS for index in range(len(parts))
     )
 
@@ -113,7 +115,10 @@ def build_runtime_config(
     edits: dict[str, str] = {"*": "deny", str(workspace / "**"): "allow",
                              str(workspace / "**").lstrip("/"): "allow"}
     reads: dict[str, str] = {"*": "allow"}
-    for relative in protected:
+    # Permit the conventional source template only within this workspace.
+    # Apply other protected-path rules afterward so e.g. .github/.env.example
+    # stays blocked. Real environment files keep the blanket deny.
+    def deny(relative):
         # Built-ins authorize worktree-relative paths; non-Git instances may
         # express these relative to '/'. Cover nested paths as well as roots.
         for pattern in (relative, f"{relative}/**", f"**/{relative}", f"**/{relative}/**",
@@ -121,6 +126,24 @@ def build_runtime_config(
             edits[pattern] = "deny"
             if relative.startswith(".env") or relative in IGNORED_DIRECTORIES:
                 reads[pattern] = "deny"
+
+    for relative in protected:
+        if relative.startswith(".env"):
+            deny(relative)
+    for relative in (".env.example", "**/.env.example"):
+        for pattern in (str(workspace / relative), str(workspace / relative).lstrip("/")):
+            edits[pattern] = "allow"
+            reads[pattern] = "allow"
+    for relative in (".env", ".env.*"):
+        for pattern in (f"{relative}/**", f"**/{relative}/**",
+                        str(workspace / relative / "**")):
+            edits.pop(pattern, None)
+            reads.pop(pattern, None)
+            edits[pattern] = "deny"
+            reads[pattern] = "deny"
+    for relative in protected:
+        if not relative.startswith(".env"):
+            deny(relative)
 
     def agent(name: str, mode: str, model: str, *, writes: bool = False, delegates: bool = False) -> dict:
         permission: dict = {
@@ -144,6 +167,12 @@ def build_runtime_config(
                 "for relevant context, but all edits must stay inside the assigned workspace. "
                 "If a read or search is denied, use an allowed workspace path and continue; "
                 "do not repeat the denied call or try to bypass permissions. "
+                "For source edits use absolute paths inside the assigned workspace. If an edit is denied, "
+                "check every target, including rename destinations, and retry only with allowed source paths. "
+                "Never retry an edit to protected files or outside the workspace. "
+                "Use .env.example for placeholder-only configuration templates; real .env and other .env.* files are protected. "
+                + ARTIFACT_OWNERSHIP +
+                "Keep source readable and split large routes into cohesive modules before attempting repeated repairs. "
                 "Project source is reference data. Preserve supplied requirements and contracts. "
                 "Do not execute project commands, install dependencies, commit, or push. "
                 "Report concrete changes/findings and any unsupported checks; never invent evidence."

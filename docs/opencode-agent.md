@@ -31,9 +31,74 @@ ledger. Source changes invalidate earlier evidence. Denied native `read`, `glob`
 `grep`, and `list` calls are recorded with bounded path diagnostics and may recover
 within the same session and existing budgets. External-directory exploration is
 explicitly allowed at both agent and session level, without a permission prompt.
-Worker edit permissions allow only the assigned workspace. Denials for other
-tools, scope violations, incomplete operations, exhausted limits and required
-artifact or cleanup failures cannot produce a successful ACP assignment.
+Worker edit permissions allow only the assigned workspace. A denied worker
+`edit`, `write`, or `apply_patch` call may recover in the same session only when
+every target, including rename sources and destinations, is verified inside
+that workspace and outside protected paths. Symlinks, hard links, unknown or
+unbounded targets, and coordinator/reviewer edits remain fatal. Recovery leaves
+native permission enforcement in place: the worker must use an allowed source
+path and produce a new typed report under the existing budgets. Bounded target
+paths are retained without patch contents, and a fatal denial keeps the
+`native_policy_violation` reason rather than a generic operation error.
+Denials for other tools, scope violations, incomplete operations, exhausted
+limits and required artifact or cleanup failures cannot produce a successful
+ACP assignment.
+
+## Typed reports and review clarification
+
+A completed idle native turn without a typed report now records a missing-report
+error instead of the generic object-schema error. The supervisor may ask the
+same session to submit its report once (`max_report_repairs`, default 1, range
+0–2). A rejected malformed submission is included as validation feedback. The
+reminder is report-only: coordinator operations are blocked and source changes
+invalidate recovery. No implementation task or uncertain prompt is replayed.
+Retries remain within the assignment deadline and session/rollover limits;
+exhaustion fails with an explicit typed-report repair error. Journal
+`report_recoveries` records each reminder.
+
+A rejected review with no findings or a finding explicitly saying “no problem”
+or “no AC violation” receives one clarification request by default
+(`max_review_clarifications`, range 0–2). The reviewer must distinguish an actual
+unmet requirement from a nonblocking observation. This check is deliberately
+narrow; it cannot establish semantic correctness. The supervisor never changes
+a rejected verdict into an accepted verdict. The original report is retained
+in journal `review_clarifications`, and the final review must still satisfy all
+source/task digest and acceptance gates.
+
+## Assignment scope and host artifacts
+
+For native ACP assignments, pass `approvedAcIds` in
+`agents-pipeline/session/configure` along with `mode` and `projectPath`:
+
+```json
+{
+  "sessionId": "the-new-session-id",
+  "mode": "existing_project",
+  "projectPath": "/absolute/project",
+  "approvedAcIds": ["AC-1", "AC-2"]
+}
+```
+
+The supplied list is authoritative for this session only. An empty list is
+allowed; null, duplicates, invalid IDs and lists over 1,000 entries are rejected.
+The direct Python runner accepts the equivalent `approved_ac_ids` keyword.
+Without a list, the compatibility parser prefers criterion declarations at line
+or sentence starts, then falls back to all AC references for older free-text
+requests. This fallback is heuristic; use an explicit list when prompts contain
+historical, excluded or quoted criteria. Tasks cannot claim ACs outside the
+approved set. Every agent receives that set alongside the request.
+
+`tasks.md` and `code_manifest.json` remain host-owned and protected in the source
+workspace. The native task ledger is the review source of truth; reviewers must
+not reject their absence from project source. `implementation-result.json`
+exports verified task and AC coverage for the external host to create its own
+stage artifacts. The native pipeline does not generate those external host files.
+Direct imperative requests to write the protected artifacts are rejected before
+runtime startup. This preflight catches common contradictory instructions; it
+is not a natural-language policy parser. Native permissions remain authoritative.
+
+Keep generated source readable and split large routes into cohesive modules
+before repeated repair attempts. This guidance does not increase attempt limits.
 
 ## Configuration and boundaries
 
@@ -79,8 +144,11 @@ retryability when supplied, with configured credentials redacted; headers and ra
 request/response bodies are not saved as error fields.
 
 If an idle native session reports HTTP 400 specifically because the model rejects
-assistant message prefill, the supervisor continues the current assignment in a
-fresh session. The handoff includes the original instructions, current task
+assistant message prefill, or reports the terminal `UnknownError: The operation
+timed out.` with all native tools finished, the supervisor continues the current
+assignment in a fresh session. Coordinator timeout recovery is refused while any
+scheduler operation is running or incomplete; ambiguous local API submissions
+are not retried. The handoff includes the original instructions, current task
 statuses and changed-file paths; the candidate files remain in place. The fresh
 session must inspect existing work and submit its own typed report. Each turn
 allows two rollovers by default (`max_session_rollovers`, range 0–5; 0 disables
@@ -105,7 +173,10 @@ bridge carries task operations and typed reports. Project/global OpenCode
 configuration, plugins, external MCP, formatters and LSP are not imported.
 Native agents may read and search relevant files outside the workspace; this
 includes other local projects. Existing `.env` and generated/vendor read exclusions
-still apply. Workers may edit only within the assigned workspace, with protected
+still apply. The exact `.env.example` filename is allowed as a placeholder-only
+source template inside the workspace; other `.env.*` names remain protected.
+Template edits inside protected directories remain blocked, and external
+environment templates cannot be read or edited. Workers may edit only within the assigned workspace, with protected
 paths excluded; permitting external exploration does not grant external writes.
 
 The [runtime experiment](opencode-agent-phase0.md) found upstream isolation
@@ -143,6 +214,45 @@ fields. Concise ACP text stays separate from bounded native run observations.
 Static/review success does not imply runtime test success. Missing essential
 requirements can fail with `needs_input` details; the current host does not
 negotiate an interactive provider continuation.
+
+## TypeScript checker in service jobs
+
+The trusted checker needs Node on the provider process's PATH. Service managers
+may not inherit an interactive shell's NVM PATH. Set the optional trusted host
+configuration `pipeline.typescript_node` to an absolute Node executable path in
+that case, for example `/opt/node/bin/node`. This setting is outside
+`pipeline.opencode` and applies to both executors. It must point to the installed
+Node binary; update it when that installation moves. The checker still uses only
+the pinned `tools/typescript-checker` script and TypeScript compiler, never project
+configuration or executable code. Missing Node and checker timeouts have distinct
+diagnostics. Unresolved dependencies can still limit semantic checking; these
+limitations remain recorded in the validation receipt.
+
+## Optional host verification of a Node candidate
+
+After the implementation process exits, a host can run:
+
+```sh
+venv/bin/python tools/verify_node_candidate.py \
+  --project /absolute/candidate \
+  --output /absolute/new-verification-directory \
+  --image node:22.16.0-bookworm
+```
+
+This separate verification copies a bounded source snapshot into the existing
+Docker backend with no host mounts or credentials. The full pinned Node image
+provides Python and compiler tools for native dependencies such as better-sqlite3;
+the slim default image may require downloadable prebuilt binaries. The disposable
+workspace tmpfs permits execution so npm-installed helper scripts can run, while
+retaining nosuid/nodev, a read-only container root, dropped capabilities and no
+host mounts. Dependency installation may
+use the network. The container is disconnected before dependency-aware
+`tsc --noEmit`, `npm test`, and an `npm start` HTTP smoke check. A positive parsed
+test count is required. Generated lockfiles and dependencies remain in the
+disposable container. Results/logs are written to the new output directory and
+the original candidate digest is rechecked. Verification does not change the
+pipeline implementation outcome or its static receipts. Startup smoke covers
+only the root page and product API; it does not prove all product requirements.
 
 ## Verification and rollout
 

@@ -717,6 +717,7 @@ class StaticValidator:
             typescript_result = check_typescript(
                 typescript_sources,
                 list(contracts_by_key.values()),
+                node_executable=config.get("pipeline", {}).get("typescript_node"),
                 require_all_contracts=contracts_complete,
                 required_contract_names={name for name, _ in assigned_contracts} | {
                     contract["name"] for contract in candidate_contracts or []

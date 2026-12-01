@@ -264,7 +264,7 @@ class DockerCli:
                     "--security-opt", "no-new-privileges:true",
                     "--user", "1000:1000",
                     "--read-only",
-                    "--tmpfs", "/tmp:rw,nosuid,nodev,size=2g",
+                    "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=2g",
                     "--workdir", "/",
                     "--env", "HOME=/tmp/home",
                     image,

@@ -774,3 +774,35 @@ def test_debug_stdout_type(agent):
     import sys
     print("TYPE:", type(sys.stdout), file=sys.stderr)
     print("REAL TYPE:", type(sys.stdout._real) if hasattr(sys.stdout, "_real") else None, file=sys.stderr)
+
+
+def test_native_session_explicit_ac_scope_reaches_runner(agent, monkeypatch, tmp_path):
+    agent.config["pipeline"]["executor"] = "opencode_agent"
+    agent._conn = _RecordingConn()
+    project = tmp_path / "project"
+    project.mkdir()
+    session = asyncio.run(agent.new_session(cwd=str(project)))
+    supplied = ["AC-1", "AC-2"]
+    asyncio.run(agent.ext_method("agents-pipeline/session/configure", {
+        "sessionId": session.session_id, "mode": "existing_project",
+        "projectPath": str(project), "approvedAcIds": supplied,
+    }))
+    supplied.append("AC-23")
+    captured = []
+    monkeypatch.setattr(acp_server, "run_pipeline", lambda config, **kwargs: captured.append(kwargs) or True)
+    asyncio.run(agent.prompt(session_id=session.session_id, prompt=[_text_block("AC-1 and AC-2; exclude AC-23")]))
+    assert captured[0]["approved_ac_ids"] == ["AC-1", "AC-2"]
+
+
+@pytest.mark.parametrize("ids", [None, "AC-1", ["AC-1", "AC-1"], ["wrong"]])
+def test_invalid_ac_scope_leaves_session_unconfigured(agent, tmp_path, ids):
+    agent.config["pipeline"]["executor"] = "opencode_agent"
+    project = tmp_path / "project"
+    project.mkdir()
+    session = asyncio.run(agent.new_session(cwd=str(project)))
+    with pytest.raises(acp.RequestError):
+        asyncio.run(agent.ext_method("agents-pipeline/session/configure", {
+            "sessionId": session.session_id, "mode": "existing_project",
+            "projectPath": str(project), "approvedAcIds": ids,
+        }))
+    assert agent._sessions[session.session_id].project_path is None

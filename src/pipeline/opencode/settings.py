@@ -15,6 +15,8 @@ class OpenCodeSettings:
     request_timeout_s: int = 60
     max_steps: int = 40
     max_session_rollovers: int = 2
+    max_report_repairs: int = 1
+    max_review_clarifications: int = 1
     max_tasks: int = 12
     max_worker_attempts: int = 3
     max_sessions: int = 30
@@ -34,6 +36,7 @@ class OpenCodeSettings:
             "wall_timeout_s": (1, 14400), "startup_timeout_s": (1, 120),
             "request_timeout_s": (1, 120), "max_steps": (1, 200),
             "max_session_rollovers": (0, 5),
+            "max_report_repairs": (0, 2), "max_review_clarifications": (0, 2),
             "max_tasks": (1, 100), "max_worker_attempts": (1, 10),
             "max_sessions": (3, 300), "max_operations": (1, 1000),
             "max_coordinator_turns": (1, 10),

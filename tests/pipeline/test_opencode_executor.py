@@ -20,7 +20,7 @@ import pytest
 import requests
 
 from pipeline import acp_server, runner
-from pipeline.opencode.executor import NativeSupervisor
+from pipeline.opencode.executor import NativeModelTimedOut, NativeSupervisor
 from pipeline.opencode.policy import COORDINATOR, REVIEWER, WORKER
 from pipeline.opencode.runtime import OpenCodeError
 from pipeline.opencode.settings import OpenCodeSettings
@@ -56,7 +56,7 @@ def config(tmp_path):
 @pytest.fixture
 def engine(monkeypatch):
     state = SimpleNamespace(scenario="repair", instances=[], trace=[], worker_started=threading.Event(), ambiguous=False, unknown_post=False,
-                            prefill_rejections={}, prompts=[], report_before_rejection=False,
+                            prefill_rejections={}, prompts=[], report_before_rejection=False, omitted_reports={}, saved_reports={}, contradictory_reviews=0,
                             prefill_error={"name": "APIError", "data": {
                                 "message": "This model does not support assistant message prefill. "
                                            "The conversation must end with a user message.",
@@ -151,6 +151,10 @@ def engine(monkeypatch):
             return {"status": "completed", "summary": "Edited the candidate.", "limitations": ["Tests not run."], "needs_input": []}
 
         def reviewer(self):
+            if state.contradictory_reviews:
+                state.contradictory_reviews -= 1
+                return {"accepted": False, "summary": "Rejected without a defect.", "findings": [
+                    {"file_path": "service.ts", "message": "No AC violation.", "task_ids": ["T-001"]}], "limitations": []}
             accepted = 'currency: "THB"' in (self.root / "service.ts").read_text()
             return {"accepted": accepted, "summary": "Reviewed actual quote source.",
                     "findings": [] if accepted else [{"file_path": "service.ts", "message": "AC-002 requires THB.", "task_ids": ["T-001"]}],
@@ -185,15 +189,23 @@ def engine(monkeypatch):
             def finish():
                 try:
                     agent = payload["agent"]
-                    value = (self.coordinator(payload["parts"][0]["text"]) if agent == COORDINATOR
-                             else self.worker() if agent == WORKER else self.reviewer())
+                    report_only = "REPORT SUBMISSION ONLY:" in payload["parts"][0]["text"]
+                    if report_only:
+                        value = state.saved_reports[agent]
+                    else:
+                        value = (self.coordinator(payload["parts"][0]["text"]) if agent == COORDINATOR
+                                 else self.worker() if agent == WORKER else self.reviewer())
+                    state.saved_reports[agent] = value
+                    omit = state.omitted_reports.get(agent, 0) > 0
+                    if omit:
+                        state.omitted_reports[agent] -= 1
                     if self.closed.is_set():
                         return
                     prefill_rejected = state.prefill_rejections.get(agent, 0) > 0
                     if prefill_rejected:
                         state.prefill_rejections[agent] -= 1
                     if ((prefill_rejected and state.report_before_rejection) or
-                            (not prefill_rejected and not
+                            (not prefill_rejected and not omit and not
                              (state.scenario in {"missing_report", "native_error"} and agent == WORKER))):
                         self.call({COORDINATOR: "coordinator_report", WORKER: "worker_report", REVIEWER: "review_report"}[agent], **value)
                     parts = ([{"type": "tool", "tool": "bash", "state": {"status": "error", "error": "Permission denied for bash"}}]
@@ -204,8 +216,15 @@ def engine(monkeypatch):
                             "error": 'The user has specified a rule which prevents this call: '
                                      '[{"permission":"external_directory","pattern":"*","action":"deny"}]',
                         }}]
+                    if state.scenario in {"denied_workspace_edit", "denied_protected_edit"} and agent == WORKER:
+                        target = self.root / ("service.ts" if state.scenario == "denied_workspace_edit" else ".github/policy.yml")
+                        parts = [{"type": "tool", "tool": "apply_patch", "state": {
+                            "status": "error", "input": {"patchText": f"*** Begin Patch\n*** Update File: {target}\n@@\n-private source\n+private replacement\n*** End Patch"},
+                            "error": "Permission denied for edit",
+                        }}]
                     self.messages[session_id].append({"info": {
                         "id": "msg_reply" + payload["messageID"], "sessionID": session_id, "role": "assistant",
+                        "agent": agent,
                         "parentID": payload["messageID"], "time": {"completed": 1}, "structured": value,
                         "error": state.prefill_error if prefill_rejected else {"name": "UnknownError", "data": {
                             "message": "Stream failed using fixture-private-key",
@@ -298,6 +317,31 @@ def test_denied_exploration_can_finish_repairs_validation_and_review(config, pro
     assert all(agent["permission"]["external_directory"] == "allow" for agent in policy["agent"].values())
 
 
+def test_denied_workspace_edit_can_recover_and_pass_all_gates(config, project, engine):
+    engine.scenario = "denied_workspace_edit"
+    assert runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project))
+    run, manifest, report = artifacts(config)
+    assert report["validation"]["passed"] and report["review"]["accepted"]
+    assert report["policy_violations"] and all(item["recoverable"] for item in report["policy_violations"])
+    assert all(item["input"] == {"paths": [str(project / "service.ts")], "paths_complete": True}
+               for item in report["policy_violations"])
+    assert "private replacement" not in (run / "execution/native-messages.json").read_text()
+    assert all(report["cleanup"].values())
+
+
+def test_protected_edit_stays_fatal_and_preserves_permission_failure(config, project, engine):
+    engine.scenario = "denied_protected_edit"
+    assert not runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project))
+    run, _, report = artifacts(config)
+    journal = json.loads((run / "execution/journal.json").read_text())
+    assert report["terminal_reason"] == "native_policy_violation"
+    assert "Native permission policy blocked apply_patch" in journal["failure_detail"]
+    assert str(project / ".github/policy.yml") in journal["failure_detail"]
+    assert not report["policy_violations"][0]["recoverable"]
+    assert (project / ".github/policy.yml").read_text() == "protected: true\n"
+    assert all(report["cleanup"].values())
+
+
 def test_native_error_message_survives_cleanup_with_credentials_redacted(config, project, engine):
     engine.scenario = "native_error"
     assert runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project)) is False
@@ -337,6 +381,8 @@ def test_denial_classification_and_bounded_path_diagnostics(config, project, tmp
         assert len(recorded["input"]["path"]) == 1024
         assert recorded["input"]["filePath"] == "/outside/file.ts"
         assert ("pattern" in recorded["input"]) is (tool == "glob")
+    elif tool == "edit":
+        assert recorded["input"] == {"paths": ["/outside/file.ts"], "paths_complete": True}
     else:
         assert "input" not in recorded
     persisted = (tmp_path / "denial-run" / "execution" / "native-messages.json").read_text()
@@ -344,6 +390,60 @@ def test_denial_classification_and_bounded_path_diagnostics(config, project, tmp
     supervisor._save()
     journal = json.loads((tmp_path / "denial-run" / "execution" / "journal.json").read_text())
     assert journal["policy_violations"] == [violation]
+
+
+@pytest.mark.parametrize("tool,targets,agent,recoverable", [
+    ("edit", ["service.ts"], WORKER, True),
+    ("write", ["src/new.ts"], WORKER, True),
+    ("apply_patch", ["service.ts", "src/new.ts"], WORKER, True),
+    ("apply_patch", ["service.ts", ".github/workflow.yml"], WORKER, False),
+    ("apply_patch", ["service.ts", "../outside.ts"], WORKER, False),
+    ("apply_patch", [".env"], WORKER, False),
+    ("apply_patch", [".env.example", "Dockerfile"], WORKER, True),
+    ("apply_patch", ["config/.env.example"], WORKER, True),
+    ("apply_patch", [".env.local"], WORKER, False),
+    ("apply_patch", [".github/.env.example"], WORKER, False),
+    ("apply_patch", ["tasks.md"], WORKER, False),
+    ("apply_patch", ["code_manifest.json"], WORKER, False),
+    ("edit", ["service.ts"], REVIEWER, False),
+    ("edit", ["service.ts"], COORDINATOR, False),
+])
+def test_edit_recovery_checks_every_target_and_role(config, project, tmp_path, tool, targets, agent, recoverable):
+    private = copy.deepcopy(config)
+    private["pipeline"]["_existing_project_path"] = str(project)
+    supervisor = NativeSupervisor(private, REQUEST, tmp_path / "edit-denial")
+    inputs = ({"patchText": "*** Begin Patch\n" + "".join(f"*** Update File: {target}\n@@\n-private source\n+private replacement\n" for target in targets) + "*** End Patch"}
+              if tool == "apply_patch" else {"filePath": targets[0], "content": "private source"})
+    supervisor._observe_messages([{"info": {"id": "msg_edit", "sessionID": "ses_edit", "role": "assistant",
+                                              "agent": agent, "time": {"completed": 1}},
+                                   "parts": [{"type": "tool", "tool": tool,
+                                              "state": {"status": "error", "input": inputs, "error": "Permission denied"}}]}])
+    assert supervisor.policy_violations[0]["recoverable"] is recoverable
+    assert supervisor.fatal_reason == (None if recoverable else "native_policy_violation")
+    assert "private source" not in (tmp_path / "edit-denial/execution/native-messages.json").read_text()
+
+
+def test_edit_targets_fail_closed_for_moves_links_and_unverified_inputs(project):
+    import os
+    from pipeline.opencode.permissions import edit_targets, workspace_edit_allowed
+    patch = "*** Begin Patch\n*** Update File: service.ts\n*** Move to: ../outside.ts\n@@\n-old\n+new\n*** End Patch"
+    assert edit_targets("apply_patch", {"patchText": patch}) == ["service.ts", "../outside.ts"]
+    assert not workspace_edit_allowed(edit_targets("apply_patch", {"patchText": patch}), project)
+    outside = project.parent / "outside.ts"
+    outside.write_text("private source")
+    (project / "linked.ts").symlink_to(outside)
+    (project / "linked-dir").symlink_to(project.parent)
+    os.link(outside, project / "hardlinked.ts")
+    assert not workspace_edit_allowed(["linked.ts"], project)
+    assert not workspace_edit_allowed(["linked-dir/outside.ts"], project)
+    assert not workspace_edit_allowed(["hardlinked.ts"], project)
+    assert not workspace_edit_allowed([str(outside)], project)
+    assert not workspace_edit_allowed(["src/../.github/workflow.yml"], project)
+    assert edit_targets("apply_patch", {"patchText": "unparsed patch with private source"}) is None
+    assert edit_targets("apply_patch", {"patchText": "*** Begin Patch\n*** Unknown: path\n*** End Patch"}) is None
+    assert edit_targets("edit", {"filePath": "x" * 1025}) is None
+    assert edit_targets("unknown", {"filePath": "service.ts"}) is None
+    assert not workspace_edit_allowed(None, project)
 
 
 def test_artifact_failure_cannot_be_reported_as_a_successful_assignment(config, project, engine, monkeypatch):
@@ -546,8 +646,11 @@ def test_stdio_bridge_accepts_worker_reports_while_delegate_is_waiting():
 
 
 @pytest.mark.parametrize("role", [WORKER, REVIEWER, COORDINATOR])
-def test_prefill_rejection_continues_in_fresh_session_and_keeps_completion_gates(config, project, engine, role):
+@pytest.mark.parametrize("reason", ["assistant_prefill_rejected", "native_model_timeout"])
+def test_terminal_error_continues_in_fresh_session_and_keeps_completion_gates(config, project, engine, role, reason):
     engine.prefill_rejections[role] = 1
+    if reason == "native_model_timeout":
+        engine.prefill_error = {"name": "UnknownError", "data": {"message": "The operation timed out."}}
     updates = []
     assert runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project), progress=updates.append)
     run, manifest, report = artifacts(config)
@@ -558,12 +661,14 @@ def test_prefill_rejection_continues_in_fresh_session_and_keeps_completion_gates
     assert replacement["continued_from"] == failed["session_id"]
     assert failed["recovery_session_id"] == replacement["id"]
     assert replacement["role"] == role
-    assert replacement["rollover_reason"] == "assistant_prefill_rejected"
+    assert replacement["rollover_reason"] == reason
     handoff, = [prompt for prompt in engine.prompts if "FRESH SESSION CONTINUATION:" in prompt["text"]]
     assert handoff["session_id"] == replacement["id"]
     assert REQUEST in handoff["text"]
     assert "service.ts" in handoff["text"]
     assert "CURRENT SUPERVISOR STATE:" in handoff["text"]
+    if reason == "native_model_timeout":
+        assert "confirmed timeout" in handoff["text"]
     # Earlier source edits survive the transition and remain visible to the new session.
     expected_source = 'total: "2"' if role == WORKER else 'total: 2'
     assert expected_source in handoff["source_before"]
@@ -583,9 +688,12 @@ def test_prefill_rejection_continues_in_fresh_session_and_keeps_completion_gates
 
 
 @pytest.mark.parametrize("limit", [0, 1, 2])
-def test_repeated_prefill_rejection_is_bounded(config, project, engine, limit):
+@pytest.mark.parametrize("timeout", [False, True])
+def test_repeated_terminal_error_is_bounded(config, project, engine, limit, timeout):
     config["pipeline"]["opencode"]["max_session_rollovers"] = limit
     engine.prefill_rejections[WORKER] = 10
+    if timeout:
+        engine.prefill_error = {"name": "UnknownError", "data": {"message": "The operation timed out."}}
     assert not runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project))
     run, _, report = artifacts(config)
     journal = json.loads((run / "execution/journal.json").read_text())
@@ -611,6 +719,7 @@ def test_prefill_rollover_respects_total_session_budget(config, project, engine)
     ("APIError", 400, "Invalid tool arguments"),
     ("APIError", 500, "This model does not support assistant message prefill."),
     ("UnknownError", 400, "This model does not support assistant message prefill."),
+    ("UnknownError", 408, "Upstream timeout with uncertain tool execution"),
 ])
 def test_other_native_errors_do_not_start_replacement_sessions(config, project, engine, name, status, message):
     engine.prefill_rejections[WORKER] = 1
@@ -623,16 +732,35 @@ def test_other_native_errors_do_not_start_replacement_sessions(config, project, 
     assert journal["failure_detail"] == f"Native {name}: {message}"
 
 
-def test_rollover_requires_a_new_report_even_if_failed_session_reported(config, project, engine):
+@pytest.mark.parametrize("timeout", [False, True])
+def test_rollover_requires_a_new_report_even_if_failed_session_reported(config, project, engine, timeout):
     engine.prefill_rejections[WORKER] = 1
+    if timeout:
+        engine.prefill_error = {"name": "UnknownError", "data": {"message": "The operation timed out."}}
     engine.report_before_rejection = True
     engine.scenario = "missing_report"
     assert not runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project))
     run, _, report = artifacts(config)
     journal = json.loads((run / "execution/journal.json").read_text())
     assert any(s.get("continued_from") for s in journal["sessions"])
-    assert "native report" in journal["failure_detail"]
+    assert "ended without submitting work4me_worker_report" in journal["failure_detail"]
     assert report["tasks"][0]["status"] == "incomplete"
+
+
+@pytest.mark.parametrize("state", ["running", "incomplete"])
+def test_coordinator_timeout_refuses_unresolved_scheduler_operations(config, project, tmp_path, monkeypatch, state):
+    config["pipeline"]["_existing_project_path"] = str(project)
+    supervisor = NativeSupervisor(config, REQUEST, tmp_path / "run")
+    supervisor.sessions.append({"id": "ses_old", "role": COORDINATOR, "task_id": None})
+    supervisor.operations.append({"kind": "tool", "state": state, "name": "delegate"})
+
+    def timed_out(*args):
+        raise NativeModelTimedOut("Native UnknownError: The operation timed out.")
+
+    monkeypatch.setattr(supervisor, "_turn_once", timed_out)
+    with pytest.raises(OpenCodeError, match="coordinator operation is unresolved"):
+        supervisor._turn("ses_old", REQUEST, COORDINATOR, {})
+    assert len(supervisor.sessions) == 1
 
 
 @pytest.mark.parametrize("value", [-1, 6, True, 1.5])
@@ -677,3 +805,82 @@ def test_subscription_rejects_legacy_executor_and_non_gpt_roles(config):
     assert any("explicit GPT" in message for message in validate_config(config))
     config["pipeline"]["executor"] = "legacy"
     assert any("requires pipeline.executor" in message for message in validate_config(config))
+
+
+def test_explicit_ac_scope_reaches_native_gate_without_incidental_refs(config, project, engine):
+    request = REQUEST + " Historical excluded AC-23 is not a requirement."
+    assert runner.run_pipeline(config, user_input=request, existing_project_path=str(project),
+                               approved_ac_ids=["AC-001", "AC-002"])
+    run, _, report = artifacts(config)
+    plan = json.loads((run / "execution/plan.json").read_text())
+    assert plan["approved_ac_ids"] == ["AC-001", "AC-002"]
+    assert report["review"]["accepted"]
+    assert all("reviewers must not require them" in runtime.config["agent"][role]["prompt"]
+               for runtime in engine.instances for role in (COORDINATOR, WORKER, REVIEWER))
+    assert "_approved_ac_ids" not in config["pipeline"]
+
+
+def test_conflicting_artifact_request_stops_before_runtime(config, project, engine):
+    with pytest.raises(ValueError, match="host-owned"):
+        runner.run_pipeline(config, user_input=REQUEST + " Write tasks.md and code_manifest.json.",
+                            existing_project_path=str(project))
+    assert not engine.instances
+    assert not Path(config["pipeline"]["runs_dir"]).exists()
+
+
+@pytest.mark.parametrize("role", [WORKER, REVIEWER, COORDINATOR])
+def test_missing_report_is_recovered_without_repeating_work(config, project, engine, role):
+    engine.omitted_reports[role] = 1
+    assert runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project))
+    run, _, report = artifacts(config)
+    journal = json.loads((run / "execution/journal.json").read_text())
+    assert len(journal["report_recoveries"]) == 1
+    assert journal["report_recoveries"][0]["agent"] == role
+    assert report["review"]["accepted"]
+    assert len(report["tasks"][0]["attempts"]) == 3
+    reminder = [p for p in engine.prompts if "REPORT SUBMISSION ONLY:" in p["text"]]
+    assert len(reminder) == 1
+    assert len(report["sessions"]) == 4
+
+
+def test_missing_report_recovery_is_bounded(config, project, engine):
+    engine.scenario = "missing_report"
+    assert not runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project))
+    run, _, _ = artifacts(config)
+    journal = json.loads((run / "execution/journal.json").read_text())
+    assert "typed-report repair budget exhausted" in journal["failure_detail"]
+    assert len(journal["report_recoveries"]) == 1
+
+
+def test_contradictory_review_gets_clarification_without_automatic_acceptance(config, project, engine):
+    engine.contradictory_reviews = 1
+    assert runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project))
+    run, _, report = artifacts(config)
+    journal = json.loads((run / "execution/journal.json").read_text())
+    assert len(journal["review_clarifications"]) == 1
+    assert journal["review_clarifications"][0]["original_report"]["accepted"] is False
+    assert report["review"]["accepted"]
+
+
+def test_contradictory_review_remains_rejected_after_clarification_limit(config, project, engine):
+    engine.contradictory_reviews = 100
+    assert not runner.run_pipeline(config, user_input=REQUEST, existing_project_path=str(project))
+    _, _, report = artifacts(config)
+    assert not report["review"]["accepted"]
+
+
+def test_report_only_recovery_blocks_coordinator_side_effects(config, project, tmp_path):
+    private = copy.deepcopy(config)
+    private["pipeline"]["_existing_project_path"] = str(project)
+    supervisor = NativeSupervisor(private, REQUEST, tmp_path / "report-only")
+    supervisor.pending_reports["coordinator_report"] = {"report_only": True, "report": None}
+    with pytest.raises(ValueError, match="Only typed report"):
+        supervisor.dispatch("register_task", {})
+    assert not supervisor.tasks
+
+
+@pytest.mark.parametrize("name", ["max_report_repairs", "max_review_clarifications"])
+@pytest.mark.parametrize("value", [-1, 3, True, 1.5])
+def test_reporting_limits_are_finite(name, value):
+    with pytest.raises(ValueError, match=name):
+        OpenCodeSettings.load({name: value})

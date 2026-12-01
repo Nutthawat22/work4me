@@ -19,6 +19,9 @@ app/
 !/tests/pipeline/test_feature_publication.py
 !/tests/pipeline/test_opencode_runtime.py
 !/tests/pipeline/test_opencode_executor.py
+!/tests/pipeline/test_opencode_request_contract.py
+!/tests/pipeline/test_typescript_checker_runtime.py
+!/tests/pipeline/test_node_candidate_verification.py
 !/tests/specialists/
 !/tests/specialists/test_file_delivery.py
 !/tests/specialists/test_existing_project_edits.py

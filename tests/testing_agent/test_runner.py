@@ -380,3 +380,18 @@ def test_container_configuration_has_no_host_mounts_privilege_or_host_network(mo
     assert "--privileged" not in captured
     assert "--mount" not in captured
     assert not any("docker.sock" in arg for arg in captured)
+
+
+def test_node_workspace_allows_installed_executables_inside_disposable_container(monkeypatch):
+    from threading import Event
+    from testing_agent.runner import AgentSettings, DockerCli
+    settings = AgentSettings()
+    docker = DockerCli(settings)
+    captured = []
+    monkeypatch.setattr(docker, "_checked", lambda argv, *args, **kwargs: captured.append(argv) or "a" * 64)
+    docker.start(settings.node_image, settings, Event())
+    argv = captured[0]
+    options = argv[argv.index("--tmpfs") + 1].split(":", 1)[1].split(",")
+    assert {"exec", "nosuid", "nodev"} <= set(options)
+    assert "--read-only" in argv and "--cap-drop=ALL" in argv
+    assert "--volume" not in argv and "--mount" not in argv

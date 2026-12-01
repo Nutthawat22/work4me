@@ -15,7 +15,7 @@ import time
 
 import pytest
 
-from pipeline.opencode.policy import build_runtime_config, validate_workspace
+from pipeline.opencode.policy import WORKER, build_runtime_config, protected_path, validate_workspace
 from pipeline.opencode.runtime import OpenCodeError, OpenCodeRuntime
 
 
@@ -35,6 +35,36 @@ def config(project):
 def test_model_generation_has_a_ten_minute_total_timeout(project):
     options = config(project)["provider"]["litellm"]["options"]
     assert all(options[key] == 600_000 for key in ("timeout", "headerTimeout", "chunkTimeout"))
+
+
+@pytest.mark.parametrize("relative,allowed", [
+    (".env.example", True), ("config/.env.example", True), ("Dockerfile", True),
+    (".env", False), (".env.local", False), (".env.production", False),
+    (".env.example.local", False), (".github/.env.example", False),
+    (".env.production/.env.example", False), (".env.example/nested/.env.example", False),
+    ("node_modules/.env.example", False), ("../outside/.env.example", False),
+])
+def test_environment_example_permission_preserves_secret_and_control_guards(project, relative, allowed):
+    from fnmatch import fnmatchcase
+    permissions = config(project)["agent"][WORKER]["permission"]
+    for target in (str((project / relative).resolve()), str((project / relative).resolve()).lstrip("/")):
+        matches = [action for pattern, action in permissions["edit"].items() if fnmatchcase(target, pattern)]
+        assert matches[-1] == ("allow" if allowed else "deny")
+    if not relative.startswith("../"):
+        assert protected_path(relative) is not allowed
+
+
+@pytest.mark.parametrize("relative,allowed", [
+    (".env.example", True), ("config/.env.example", True),
+    (".env", False), (".env.local", False), (".env.example.local", False),
+    ("../outside/.env.example", False),
+])
+def test_environment_read_permission_is_limited_to_workspace_examples(project, relative, allowed):
+    from fnmatch import fnmatchcase
+    reads = config(project)["agent"][WORKER]["permission"]["read"]
+    target = str((project / relative).resolve())
+    assert [action for pattern, action in reads.items() if fnmatchcase(target, pattern)][-1] == (
+        "allow" if allowed else "deny")
 
 
 def test_external_directory_permission_is_granted_when_creating_sessions(monkeypatch, project):

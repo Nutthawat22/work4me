@@ -7,6 +7,9 @@ free of validation logic — this module is the single place that knows
 what keys/types every part of the pipeline actually reads.
 """
 
+from pathlib import Path
+
+
 VALID_PROVIDERS = {"acp"}
 
 REQUIRED_TOP_LEVEL: dict[str, type] = {
@@ -38,6 +41,7 @@ REQUIRED_PIPELINE_KEYS: dict[str, type] = {
 # default a caller should use when this key is omitted.
 OPTIONAL_PIPELINE_KEYS: dict[str, type] = {
     "max_prompt_content_chars": int,
+    "typescript_node": str,
 }
 
 REQUIRED_LANGUAGE_KEYS: dict[str, tuple] = {
@@ -167,6 +171,10 @@ def validate_config(config: dict) -> list[str]:
                     f"pipeline.{key} must be {_article(expected_type)} {_type_name(expected_type)}, "
                     f"got {type(pipeline_cfg[key]).__name__}"
                 )
+
+    if isinstance(pipeline_cfg, dict) and isinstance(pipeline_cfg.get("typescript_node"), str):
+        if not Path(pipeline_cfg["typescript_node"]).is_absolute():
+            errors.append("pipeline.typescript_node must be an absolute Node executable path")
 
     # languages.*
     languages = config.get("languages")

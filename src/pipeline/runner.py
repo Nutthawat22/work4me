@@ -511,6 +511,7 @@ def run_pipeline(
     existing_project_path: str | None = None,
     resume_request: ResumeRequest | None = None,
     cancellation=None,
+    approved_ac_ids: list[str] | None = None,
 ) -> bool:
     """
     Run one full pipeline pass end-to-end (run-dir creation -> decompose
@@ -537,6 +538,8 @@ def run_pipeline(
         existing_project_path: Optional absolute server-side project
             directory. When set, specialists edit its owned files in place;
             run artifacts remain under pipeline.runs_dir.
+        approved_ac_ids: Optional authoritative native-assignment AC list.
+            Overrides heuristic extraction from user_input; native executor only.
         progress: Optional structured progress callback. Completed task
             counts represent specialist attempts; retries add to the count.
 
@@ -551,8 +554,15 @@ def run_pipeline(
     executor = selected_executor(config)
     if executor == "opencode_agent":
         OpenCodeSettings.load(config["pipeline"].get("opencode"))
+        from pipeline.opencode.request_contract import validate_ac_ids, validate_request
+        if approved_ac_ids is not None:
+            approved_ac_ids = validate_ac_ids(approved_ac_ids)
+        if user_input is not None:
+            validate_request(user_input)
         if existing_project_path is None or work_items is not None or resume_request is not None:
             raise ValueError("opencode_agent currently requires a fresh existing_project free-text assignment; use legacy explicitly for other modes")
+    if approved_ac_ids is not None and executor != "opencode_agent":
+        raise ValueError("approved_ac_ids is currently supported only by opencode_agent")
     if label is None:
         if user_input is None:
             raise ValueError("label is required when work_items is given")
@@ -569,6 +579,9 @@ def run_pipeline(
             run_config = copy.deepcopy(config)
             pipeline_config = run_config["pipeline"]
             pipeline_config.pop("_active_run_dir", None)
+            pipeline_config.pop("_approved_ac_ids", None)
+            if approved_ac_ids is not None:
+                pipeline_config["_approved_ac_ids"] = list(approved_ac_ids)
             if resume_request is not None:
                 requested_root = os.path.realpath(existing_project_path) if existing_project_path else None
                 if resume_request.project_root != requested_root:
