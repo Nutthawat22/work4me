@@ -119,7 +119,7 @@ def test_ancestor_configuration_and_accessible_source_links_are_refused(project)
 
 @pytest.fixture
 def owned_server(monkeypatch):
-    state = {"requests": [], "environment": None, "version": "1.19.0", "terminated": []}
+    state = {"requests": [], "responses": {}, "environment": None, "version": "1.19.0", "terminated": []}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -131,7 +131,10 @@ def owned_server(monkeypatch):
             if self.command == "POST":
                 self.rfile.read(int(self.headers.get("Content-Length", "0")))
             status, body, content_type = 200, b"{}", "application/json"
-            if path == "/global/health":
+            responses = state["responses"].get((self.command, path))
+            if responses:
+                status, body = responses.pop(0)
+            elif path == "/global/health":
                 body = json.dumps({"healthy": True, "version": "1.19.0"}).encode()
             elif path == "/slow":
                 time.sleep(0.15)
@@ -247,6 +250,46 @@ def test_failed_or_ambiguous_post_is_never_retried(owned_server, project, path):
         with pytest.raises(OpenCodeError):
             runtime.request("POST", path, {"operation": "one prompt"}, timeout_s=0.03)
     assert owned_server["requests"].count(("POST", path)) == 1
+
+
+def test_session_poll_recovers_without_reposting_prompt(owned_server, project):
+    prompt = ("POST", "/session/ses_test/prompt_async")
+    messages = ("GET", "/session/ses_test/message")
+    status = ("GET", "/session/status")
+    owned_server["responses"][messages] = [(200, b"truncated JSON"), (200, b'[{"info":{"id":"msg_test"}}]')]
+    owned_server["responses"][status] = [(503, b"busy"), (200, b'{"ses_test":{"type":"busy"}}')]
+
+    with OpenCodeRuntime(project, config(project)) as runtime:
+        runtime.request(*prompt, {"messageID": "msg_test"})
+        assert runtime.request(*messages) == [{"info": {"id": "msg_test"}}]
+        assert runtime.request(*status) == {"ses_test": {"type": "busy"}}
+    assert owned_server["requests"][1:] == [prompt, messages, messages, status, status]
+
+
+@pytest.mark.parametrize(("code", "expected", "count"), [
+    (200, "returned invalid JSON after 3 attempts", 3),
+    (503, "returned HTTP 503 after 3 attempts", 3),
+    (401, "returned HTTP 401", 1),
+])
+def test_session_poll_reports_safe_failure(owned_server, project, code, expected, count):
+    poll = ("GET", "/session/ses_test/message")
+    secret = b"private response content"
+    owned_server["responses"][poll] = [(code, secret)] * 4
+    with OpenCodeRuntime(project, config(project)) as runtime:
+        with pytest.raises(OpenCodeError, match=expected) as error:
+            runtime.request(*poll)
+    assert secret.decode() not in str(error.value)
+    assert owned_server["requests"].count(poll) == count
+
+
+def test_session_poll_does_not_retry_past_run_deadline(owned_server, project, monkeypatch):
+    poll = ("GET", "/session/status")
+    owned_server["responses"][poll] = [(503, b"busy")]
+    monkeypatch.setattr("pipeline.opencode.runtime._POLL_RETRY_DELAYS_S", (120,))
+    with OpenCodeRuntime(project, config(project), wall_timeout_s=60) as runtime:
+        with pytest.raises(OpenCodeError, match="HTTP 503 after 1 attempt"):
+            runtime.request(*poll)
+    assert owned_server["requests"].count(poll) == 1
 
 
 def test_response_limit_and_api_path_validation(owned_server, project):

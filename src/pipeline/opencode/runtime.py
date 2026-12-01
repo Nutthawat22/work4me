@@ -20,12 +20,21 @@ from typing import Iterator
 from pipeline.opencode.auth import SubscriptionAuth
 
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
 from pipeline.opencode.policy import RUNTIME_VERSION, SESSION_PERMISSIONS, validate_workspace
 
 
+_POLL_RETRY_DELAYS_S = (0.25, 0.75)
+_TRANSIENT_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
+
+
 class OpenCodeError(RuntimeError):
     """A bounded runtime/transport failure, with no provider secrets in its text."""
+
+
+class _TransientRequestError(OpenCodeError):
+    """An incomplete response that can be retried for a session read."""
 
 
 class OpenCodeRuntime:
@@ -200,14 +209,34 @@ class OpenCodeRuntime:
         return remaining
 
     def request(self, method: str, path: str, payload: dict | None = None, *, timeout_s: float | None = None):
-        """Issue one API operation. Callers reconcile ambiguous POST failures."""
+        """Retry transient session reads. Callers reconcile ambiguous POST failures."""
         if not path.startswith("/") or path.startswith("//"):
             raise ValueError("OpenCode paths must be relative API paths")
         if isinstance(timeout_s, bool) or (timeout_s is not None and (
             not isinstance(timeout_s, (int, float)) or not 0 < timeout_s < float("inf")
         )):
             raise ValueError("OpenCode request timeout must be finite and positive")
-        timeout = min(self._remaining(), self.request_timeout_s if timeout_s is None else timeout_s)
+        endpoint = path.split("?", 1)[0]
+        is_poll = method == "GET" and (
+            endpoint == "/session/status" or re.fullmatch(r"/session/[^/]+/message", endpoint)
+        )
+        delays = _POLL_RETRY_DELAYS_S if is_poll else ()
+        timeout = self.request_timeout_s if timeout_s is None else timeout_s
+        for attempt, delay in enumerate((*delays, None), 1):
+            try:
+                return self._request_once(method, path, payload, timeout)
+            except _TransientRequestError as error:
+                if not is_poll:
+                    raise
+                remaining = self._deadline - time.monotonic()
+                if (delay is None or remaining <= delay or self.process.poll() is not None
+                        or self._stop.wait(delay)):
+                    count = "attempt" if attempt == 1 else "attempts"
+                    raise OpenCodeError(f"{error} after {attempt} {count}") from error
+
+    def _request_once(self, method: str, path: str, payload: dict | None, timeout_s: float):
+        timeout = min(self._remaining(), timeout_s)
+        operation = f"OpenCode {method} {path.split('?', 1)[0]}"
         try:
             with self._http.request(
                 method, self.base_url + path, json=payload, params={"directory": str(self.workspace)},
@@ -215,7 +244,8 @@ class OpenCodeRuntime:
                 allow_redirects=False,
             ) as response:
                 if not 200 <= response.status_code < 300:
-                    raise OpenCodeError(f"OpenCode {method} {path.split('?')[0]} returned HTTP {response.status_code}")
+                    error_type = _TransientRequestError if response.status_code in _TRANSIENT_HTTP_STATUS else OpenCodeError
+                    raise error_type(f"{operation} returned HTTP {response.status_code}")
                 if response.status_code == 204:
                     return None
                 chunks = []
@@ -227,9 +257,21 @@ class OpenCodeRuntime:
                     if time.monotonic() >= self._deadline:
                         raise OpenCodeError("OpenCode operation exhausted the run deadline")
                     chunks.append(chunk)
-                return json.loads(b"".join(chunks))
-        except (requests.RequestException, ValueError) as error:
-            raise OpenCodeError(f"OpenCode {method} {path.split('?')[0]} did not return a complete response") from error
+                try:
+                    return json.loads(b"".join(chunks))
+                except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                    raise _TransientRequestError(f"{operation} returned invalid JSON") from error
+        except requests.Timeout as error:
+            raise _TransientRequestError(f"{operation} timed out") from error
+        except requests.ConnectionError as error:
+            # Requests wraps a read timeout during response streaming as a connection error.
+            read_timeout = error.args and isinstance(error.args[0], ReadTimeoutError)
+            detail = "timed out reading the response" if read_timeout else "could not complete the connection"
+            raise _TransientRequestError(f"{operation} {detail}") from error
+        except (requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError) as error:
+            raise _TransientRequestError(f"{operation} returned an incomplete or unreadable response body") from error
+        except requests.RequestException as error:
+            raise OpenCodeError(f"{operation} failed to complete the HTTP request") from error
 
     def events(self, stop: threading.Event) -> Iterator[dict]:
         """Read bounded SSE frames; GET reconnection never replays a prompt."""
